@@ -23,7 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Install GNU time (peak memory)
         run: sudo apt-get install -y time
       - name: Fetch guava
