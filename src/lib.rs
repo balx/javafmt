@@ -4,8 +4,10 @@
 //! 2.0. This is a port of google-java-format (<https://github.com/google/google-java-format>);
 //! see NOTICE.
 
+pub mod ast;
 pub mod input;
 pub mod lexer;
+pub mod parser;
 pub mod text;
 
 use std::fmt;
@@ -101,8 +103,25 @@ impl Default for Options {
 
 /// Formats a whole Java compilation unit, like the gjf CLI.
 ///
-/// So far this only lexes: it returns the input unchanged, or the first lexical error.
+/// So far this only lexes and parses: it returns the input unchanged, or the first syntax error.
 pub fn format(source: &str, _options: &Options) -> Result<String, FormatError> {
-    input::Input::new(source)?;
-    Ok(source.to_string())
+    catch(|| {
+        let input = input::Input::new(source)?;
+        parser::parse(source, &input.toks)?;
+        Ok(source.to_string())
+    })
+}
+
+fn catch<T>(f: impl FnOnce() -> Result<T, FormatError>) -> Result<T, FormatError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "internal error".into());
+            Err(FormatError::new(format!("internal formatter error: {msg}")))
+        }
+    }
 }
