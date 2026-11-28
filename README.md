@@ -86,8 +86,8 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/balx/javafmt/releases/l
 # Windows (PowerShell)
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/balx/javafmt/releases/latest/download/javafmt-installer.ps1 | iex"
 
-# from source
-cargo install --git https://github.com/balx/javafmt
+# from crates.io
+cargo install javafmt
 ```
 
 The binary is `javafmt` (about 1 MB, no runtime dependencies). It reads UTF-8 and writes UTF-8.
