@@ -32,8 +32,21 @@ Times are hyperfine means (20, 10 and 5 runs); memory is hyperfine's mean peak R
 move between runs: an earlier run on the same machine measured 19.8x, 10.7x and 3.6x for the same
 three rows. Process startup alone (`javafmt --version`) takes about 8 ms on this machine.
 
+On a GitHub-hosted runner (`ubuntu-latest`, 4 cores), from the
+[Benchmark workflow](https://github.com/balx/javafmt/actions/runs/46154732599), which also checked
+that all 3258 guava files come out identical:
+
+| Workload | google-java-format | javafmt | Speedup | Peak memory (gjf / javafmt) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 file (`ImmutableList.java`, 957 lines) | 860 ms ± 15 | 17.3 ms ± 0.2 | 49.8x | 160 MiB / 7 MiB |
+| 216 files (`com.google.common.collect`) | 5.19 s ± 0.20 | 0.447 s ± 0.002 | 11.6x | 1148 MiB / 81 MiB |
+| 3258 files (all of guava, one invocation) | 23.4 s ± 0.5 | 5.36 s ± 0.03 | 4.4x | 1940 MiB / 218 MiB |
+
+The runner is slower than the laptop and JVM startup costs it more, so the single-file gap is
+wider there.
+
 Where gjf comes closer: on a large batch the JVM's startup cost is amortized and its JIT warms up,
-so on all of guava in one invocation javafmt is only 2.3x to 3.6x faster. Both tools format files
+so on all of guava in one invocation javafmt is only 2.3x to 4.4x faster. Both tools format files
 in parallel. The big win is the per-invocation case: format-on-save and pre-commit hooks on a few
 files, where gjf spends most of its time starting the JVM.
 
