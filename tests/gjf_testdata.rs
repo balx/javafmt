@@ -1,10 +1,23 @@
 //! google-java-format's own formatter testdata, run through javafmt.
 //!
-//! `tests/testdata` and `tests/testjavadoc` hold a vendored subset, formatted with the default
-//! options.
+//! `tests/testdata` and `tests/testjavadoc` hold a vendored subset.
+//!
+//! Modes match gjf's tests: testdata uses FormatterIntegrationTest's settings (cleanups off,
+//! modifiers reordered); testjavadoc uses `new Formatter().formatSource` (cleanups on).
 
 use javafmt::Options;
 use std::path::{Path, PathBuf};
+
+fn testdata_options() -> Options {
+    Options {
+        cleanup: false,
+        ..Default::default()
+    }
+}
+
+fn javadoc_options() -> Options {
+    Options::default()
+}
 
 /// Formats every `*.input` in `dir`, compares with `*.output`, and checks idempotence.
 /// Returns (cases, failures).
@@ -50,11 +63,11 @@ fn check(label: &str, dir: &Path, options: &Options) {
 #[test]
 fn vendored_testdata() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata");
-    check("vendored testdata", &dir, &Options::default());
+    check("vendored testdata", &dir, &testdata_options());
 }
 
 #[test]
 fn vendored_testjavadoc() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testjavadoc");
-    check("vendored testjavadoc", &dir, &Options::default());
+    check("vendored testjavadoc", &dir, &javadoc_options());
 }

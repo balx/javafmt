@@ -25,6 +25,10 @@ Options:
     Maximum line length (default is 100).
   --skip-javadoc-formatting
     Do not reformat javadoc.
+  --skip-reordering-modifiers
+    Do not reorder modifiers into the JLS-recommended order.
+  --cleanup[=(true|false)]
+    Enables non-whitespace cleanups, such as removing redundant semicolons (default is true).
   --dry-run, -n
     Prints the paths of the files whose contents would change if the formatter were run normally.
   --set-exit-if-changed
@@ -158,6 +162,12 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
             "--version" | "-version" | "-v" => p.version = true,
             "--help" | "-help" | "-h" => p.help = true,
             "--skip-javadoc-formatting" => options.format_javadoc = false,
+            "--skip-reordering-modifiers" => options.reorder_modifiers = false,
+            "--cleanup" => match value.as_deref() {
+                None | Some("true") => options.cleanup = true,
+                Some("false") => options.cleanup = false,
+                Some(v) => return Err(format!("unexpected --cleanup value: {v}")),
+            },
             "--max-line-length" => {
                 let n = parse_int(get_value(value)?, &flag)?;
                 if n == 0 || n > 999 {

@@ -6,6 +6,7 @@
 
 pub mod ast;
 pub mod builder;
+pub mod cleanup;
 pub mod comments;
 pub mod doc;
 pub mod input;
@@ -99,6 +100,8 @@ impl std::error::Error for FormatError {}
 pub struct Options {
     pub max_line_length: usize,
     pub format_javadoc: bool,
+    pub reorder_modifiers: bool,
+    pub cleanup: bool,
 }
 
 impl Default for Options {
@@ -106,6 +109,8 @@ impl Default for Options {
         Options {
             max_line_length: 100,
             format_javadoc: true,
+            reorder_modifiers: true,
+            cleanup: true,
         }
     }
 }
@@ -125,12 +130,10 @@ pub fn format_ranges(
     options: &Options,
 ) -> Result<String, FormatError> {
     catch(|| {
-        let reps = format_replacements(source, ranges, options, true)?;
-        let mut formatted = source.to_string();
-        for r in reps.iter().rev() {
-            formatted.replace_range(r.start..r.end, &r.text);
-        }
-        Ok(formatted)
+        let cleaned = cleanup::apply(source, ranges, options)?;
+        let reps =
+            format_replacements(&cleaned.contents, &cleaned.ranges, options, options.cleanup)?;
+        Ok(cleanup::Edit::apply(&cleaned.contents, &reps).contents)
     })
 }
 
