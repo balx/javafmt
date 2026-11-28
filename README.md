@@ -1,5 +1,7 @@
 # javafmt
 
+[![CI](https://github.com/balx/javafmt/actions/workflows/ci.yml/badge.svg)](https://github.com/balx/javafmt/actions/workflows/ci.yml)
+
 **Byte-identical to google-java-format, no JVM, about 20x faster on a single file.**
 
 ![javafmt vs google-java-format benchmark](docs/bench.svg)
@@ -18,7 +20,7 @@ Apple M5 Pro (18 cores), macOS 27.2. Reference: the official google-java-format 
 on Zulu JDK 25.0.3 with default JVM flags (the nixpkgs wrapper). Both tools run with `--dry-run`
 on [guava](https://github.com/google/guava) (already gjf-formatted), so each run reads, formats and
 compares every file. Measured with [hyperfine](https://github.com/sharkdp/hyperfine) and
-`/usr/bin/time -l`; reproduce with `scripts/bench.sh`.
+`/usr/bin/time -l`; reproduce with `scripts/bench.sh <guava-checkout>`, or run the [Benchmark workflow](https://github.com/balx/javafmt/actions/workflows/bench.yml), which also runs on every release and posts the tables to the run summary.
 
 | Workload | google-java-format | javafmt | Speedup | Peak memory (gjf / javafmt) |
 | --- | ---: | ---: | ---: | ---: |
@@ -73,13 +75,20 @@ records, sealed types, pattern matching switches). Reproduce with `scripts/diff_
 
 ## Install
 
-From source (needs a Rust toolchain; the repo's `flake.nix` provides one via `nix develop`):
+Prebuilt binaries for macOS, Linux and Windows are on the [releases page](https://github.com/balx/javafmt/releases/latest).
 
 ```sh
-cargo install --path .
+# macOS and Linux
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/balx/javafmt/releases/latest/download/javafmt-installer.sh | sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/balx/javafmt/releases/latest/download/javafmt-installer.ps1 | iex"
+
+# from source
+cargo install --git https://github.com/balx/javafmt
 ```
 
-The binary is `javafmt` (about 1 MB, statically linked Rust, no runtime dependencies). It reads UTF-8 and writes UTF-8.
+The binary is `javafmt` (about 1 MB, no runtime dependencies). It reads UTF-8 and writes UTF-8.
 
 ## Usage
 

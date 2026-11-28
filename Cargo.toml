@@ -5,6 +5,9 @@ edition = "2024"
 description = "A fast, byte-identical Rust port of google-java-format"
 license = "Apache-2.0"
 rust-version = "1.85"
+repository = "https://github.com/balx/javafmt"
+keywords = ["java", "formatter", "google-java-format", "fmt"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lib]
 name = "javafmt"
@@ -21,3 +24,8 @@ lto = true
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
