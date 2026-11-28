@@ -1,0 +1,53 @@
+//! google-java-format's own formatter testdata, run through javafmt.
+//!
+//! `tests/testdata` holds a vendored subset, formatted with the default options.
+
+use javafmt::Options;
+use std::path::{Path, PathBuf};
+
+/// Formats every `*.input` in `dir`, compares with `*.output`, and checks idempotence.
+/// Returns (cases, failures).
+fn run_dir(dir: &Path, options: &Options) -> (usize, Vec<String>) {
+    let mut inputs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "input"))
+        .collect();
+    inputs.sort();
+    let mut failures = Vec::new();
+    for input_path in &inputs {
+        let input = std::fs::read_to_string(input_path).unwrap();
+        let expected = std::fs::read_to_string(input_path.with_extension("output")).unwrap();
+        let name = input_path
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        match javafmt::format(&input, options) {
+            Ok(out) if out == expected => match javafmt::format(&out, options) {
+                Ok(again) if again == out => {}
+                _ => failures.push(format!("{name}: not idempotent")),
+            },
+            Ok(_) => failures.push(format!("{name}: output differs")),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    (inputs.len(), failures)
+}
+
+fn check(label: &str, dir: &Path, options: &Options) {
+    let (n, failures) = run_dir(dir, options);
+    eprintln!("{label}: {} of {n} passed", n - failures.len());
+    assert!(n > 0, "{label}: no cases found in {}", dir.display());
+    assert!(
+        failures.is_empty(),
+        "{label} failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn vendored_testdata() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata");
+    check("vendored testdata", &dir, &Options::default());
+}

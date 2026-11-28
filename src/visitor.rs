@@ -1,0 +1,2190 @@
+// Copyright 2015 Google Inc. Licensed under the Apache License, Version 2.0.
+// Port of com.google.googlejavaformat.java.JavaInputAstVisitor.
+
+use crate::FormatError;
+use crate::ast::*;
+use crate::builder::{BlankLine, LayoutBuilder};
+use crate::doc::{BreakMode, Indent, TagId};
+use crate::input::Tok;
+use crate::text::{self, jlen};
+use std::collections::HashSet;
+
+const MAX_ITEM_LENGTH_FOR_FILLING: i32 = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
+    None,
+    Field,
+    Parameter,
+}
+
+#[derive(Clone, Copy)]
+enum AnnoOrMod<'a> {
+    Mod(&'a Tok),
+    Anno(Id),
+}
+
+pub struct Visitor<'a> {
+    ast: &'a Ast,
+    pub b: LayoutBuilder<'a>,
+    src: &'a str,
+    im: i32,
+    minus_two: Indent,
+    minus_four: Indent,
+    plus_two: Indent,
+    plus_four: Indent,
+    path: Vec<Id>,
+    type_annotation_simple_names: HashSet<String>,
+}
+
+const TYPE_ANNOTATIONS: &[&str] = &[
+    "org.jspecify.annotations.NonNull",
+    "org.jspecify.annotations.Nullable",
+    "org.checkerframework.checker.nullness.qual.NonNull",
+    "org.checkerframework.checker.nullness.qual.Nullable",
+];
+
+impl<'a> Visitor<'a> {
+    pub fn new(ast: &'a Ast, b: LayoutBuilder<'a>, src: &'a str, im: i32) -> Self {
+        Visitor {
+            ast,
+            b,
+            src,
+            im,
+            minus_two: Indent::Const(-2 * im),
+            minus_four: Indent::Const(-4 * im),
+            plus_two: Indent::Const(2 * im),
+            plus_four: Indent::Const(4 * im),
+            path: Vec::new(),
+            type_annotation_simple_names: HashSet::new(),
+        }
+    }
+
+    // ---- small helpers ----
+
+    fn k(&self, id: Id) -> &'a Kind {
+        &self.ast.nodes[id].kind
+    }
+    fn start(&self, id: Id) -> usize {
+        self.ast.start(id)
+    }
+    fn end(&self, id: Id) -> usize {
+        self.ast.end(id)
+    }
+    fn zero() -> Indent {
+        Indent::ZERO
+    }
+    fn token(&mut self, s: &str) {
+        self.b.token(s);
+    }
+    fn token_i(&mut self, s: &str, plus_indent_comments_before: Indent) {
+        self.b
+            .token_full(s, true, plus_indent_comments_before, None, None);
+    }
+    fn token_break_trailing_comment(&mut self, s: &str, indent: Indent) {
+        self.b.token_full(s, true, Indent::ZERO, Some(indent), None);
+    }
+    fn sync(&mut self, id: Id) {
+        let s = self.start(id);
+        if s != NOPOS {
+            self.b.sync(s);
+        }
+    }
+    fn gen_sym(&mut self) -> TagId {
+        self.b.new_tag()
+    }
+    fn source(&self, id: Id) -> &'a str {
+        let src: &'a str = self.src;
+        &src[self.start(id)..self.end(id)]
+    }
+    fn length(&self, id: Id) -> i32 {
+        jlen(self.source(id)) as i32
+    }
+    fn break_fill(&mut self, flat: &'static str) {
+        self.b.break_to_fill(flat);
+    }
+    fn break_op(&mut self, flat: &'static str) {
+        self.b.break_unified(flat);
+    }
+
+    fn scan_opt(&mut self, id: Option<Id>) {
+        if let Some(id) = id {
+            self.scan(id);
+        }
+    }
+
+    pub fn scan(&mut self, id: Id) {
+        self.path.push(id);
+        let previous = self.b.depth();
+        self.visit(id);
+        self.path.pop();
+        self.b.check_closed(previous);
+    }
+
+    fn visit(&mut self, id: Id) {
+        match self.k(id) {
+            Kind::CompilationUnit { .. } => self.visit_compilation_unit(id),
+            Kind::Class(_) => self.visit_class(id),
+            Kind::Method(_) => self.visit_method(id),
+            Kind::Variable(_) => {
+                self.sync(id);
+                let dir = self.field_annotation_direction(self.ast.var(id).mods);
+                self.visit_variables(&[id], DeclKind::None, dir);
+            }
+            Kind::Block { .. } => self.visit_block(id, false, false, false),
+            Kind::Empty => {
+                self.sync(id);
+                self.drop_empty_declarations();
+            }
+            Kind::Ident { name } => {
+                self.sync(id);
+                self.token(name);
+            }
+            Kind::Select { .. } => {
+                self.sync(id);
+                self.visit_dot(id);
+            }
+            Kind::Literal { .. } => self.visit_literal(id),
+            Kind::PrimitiveType { name } => {
+                self.sync(id);
+                self.token(name);
+            }
+            Kind::ArrayType { .. } => {
+                self.sync(id);
+                self.visit_annotated_array_type(id);
+            }
+            Kind::ParameterizedType { base, args } => {
+                self.sync(id);
+                if args.is_empty() {
+                    self.scan(*base);
+                    self.token("<");
+                    self.token(">");
+                } else {
+                    self.b.open(self.plus_four.clone());
+                    self.scan(*base);
+                    self.token("<");
+                    self.b.break_unified("");
+                    self.b.open(Self::zero());
+                    let mut first = true;
+                    for &a in args {
+                        if !first {
+                            self.token(",");
+                            self.break_op(" ");
+                        }
+                        self.scan(a);
+                        first = false;
+                    }
+                    self.b.close();
+                    self.b.close();
+                    self.token(">");
+                }
+            }
+            Kind::Wildcard { kind, bound } => {
+                self.sync(id);
+                self.b.open(Self::zero());
+                self.token("?");
+                if let Some(bd) = bound {
+                    self.b.open(self.plus_four.clone());
+                    self.b.space();
+                    self.token(if *kind == WildKind::Extends {
+                        "extends"
+                    } else {
+                        "super"
+                    });
+                    self.break_op(" ");
+                    self.scan(*bd);
+                    self.b.close();
+                }
+                self.b.close();
+            }
+            Kind::AnnotatedType { annos, underlying } => {
+                self.sync(id);
+                match self.k(*underlying) {
+                    Kind::Select { expr, name } => {
+                        self.scan(*expr);
+                        self.token(".");
+                        self.visit_annotations(annos, false, false);
+                        self.break_fill(" ");
+                        self.token(name);
+                    }
+                    Kind::ArrayType { .. } => self.visit_annotated_array_type(id),
+                    _ => {
+                        self.visit_annotations(annos, false, false);
+                        self.break_fill(" ");
+                        self.scan(*underlying);
+                    }
+                }
+            }
+            Kind::Annotation { .. } => self.visit_annotation(id),
+            Kind::TypeParameter {
+                annotations,
+                name,
+                bounds,
+            } => {
+                self.sync(id);
+                self.b.open(Self::zero());
+                self.visit_annotations(annotations, false, true);
+                self.token(name);
+                if !bounds.is_empty() {
+                    self.b.space();
+                    self.token("extends");
+                    self.b.open(self.plus_four.clone());
+                    self.break_op(" ");
+                    self.b.open(self.plus_four.clone());
+                    let mut first = true;
+                    for &t in bounds {
+                        if !first {
+                            self.break_fill(" ");
+                            self.token("&");
+                            self.b.space();
+                        }
+                        self.scan(t);
+                        first = false;
+                    }
+                    self.b.close();
+                    self.b.close();
+                }
+                self.b.close();
+            }
+            Kind::Modifiers { .. } => panic!("expected manual descent into modifiers"),
+            Kind::Module { .. } => self.visit_module(id),
+            Kind::Exports { pkg, modules } => {
+                self.visit_directive("exports", "to", *pkg, modules.as_deref())
+            }
+            Kind::Opens { pkg, modules } => {
+                self.visit_directive("opens", "to", *pkg, modules.as_deref())
+            }
+            Kind::Provides { service, impls } => {
+                self.visit_directive("provides", "with", *service, Some(impls))
+            }
+            Kind::Requires { name } => {
+                self.token("requires");
+                self.b.space();
+                loop {
+                    if self.b.peek_is("static") {
+                        self.token("static");
+                        self.b.space();
+                    } else if self.b.peek_is("transitive") {
+                        self.token("transitive");
+                        self.b.space();
+                    } else {
+                        break;
+                    }
+                }
+                self.scan(*name);
+                self.token(";");
+            }
+            Kind::Uses { name } => {
+                self.token("uses");
+                self.b.space();
+                self.scan(*name);
+                self.token(";");
+            }
+            Kind::Import { .. } => self.visit_import(id),
+            Kind::Package { .. } => {}
+            _ => self.unsupported(id),
+        }
+    }
+
+    /// Reports syntax that this version of the visitor cannot lay out yet.
+    fn unsupported(&mut self, id: Id) {
+        if self.b.error.is_none() {
+            let msg = "javafmt cannot format this syntax yet";
+            self.b.error = Some(FormatError::at(self.src, self.start(id), msg));
+        }
+    }
+
+    // ---- compilation unit ----
+
+    fn visit_compilation_unit(&mut self, id: Id) {
+        let Kind::CompilationUnit {
+            pkg,
+            imports,
+            decls,
+            module,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        let mut after_first_token = false;
+        if let Some(p) = pkg {
+            let Kind::Package { annotations, name } = self.k(*p) else {
+                unreachable!()
+            };
+            if !annotations.is_empty() {
+                for &a in annotations {
+                    self.b.forced_break();
+                    self.scan(a);
+                }
+                self.b.forced_break();
+            }
+            self.b.open(self.plus_four.clone());
+            self.token("package");
+            self.b.space();
+            self.visit_name(*name);
+            self.b.close();
+            self.token(";");
+            self.b.forced_break();
+            after_first_token = true;
+        }
+        self.drop_empty_declarations();
+        if !imports.is_empty() {
+            if after_first_token {
+                self.b.blank_line_wanted(BlankLine::Yes);
+            }
+            for &i in imports {
+                self.b.blank_line_wanted(BlankLine::Preserve);
+                self.scan(i);
+                self.b.forced_break();
+            }
+            after_first_token = true;
+        }
+        self.drop_empty_declarations();
+        for &t in decls {
+            if after_first_token {
+                self.b.blank_line_wanted(BlankLine::Yes);
+            }
+            self.scan(t);
+            self.b.forced_break();
+            after_first_token = true;
+            self.drop_empty_declarations();
+        }
+        if let Some(m) = module {
+            if after_first_token {
+                self.b.blank_line_wanted(BlankLine::Yes);
+            }
+            self.visit_module(*m);
+            self.b.forced_break();
+        }
+    }
+
+    fn drop_empty_declarations(&mut self) {
+        while self.b.peek_is(";") {
+            self.b.forced_break();
+            self.token(";");
+        }
+    }
+
+    fn javadoc_position(&self, id: Id) -> Option<usize> {
+        let pos = self.start(id);
+        if pos == NOPOS {
+            return None;
+        }
+        let input = self.b.input;
+        let token = input.token_at(pos)?;
+        for &t in input.tokens[token].before.iter().rev() {
+            let tok = &input.toks[t];
+            if tok.text.starts_with("/**") || tok.text.starts_with("///") {
+                return Some(tok.position);
+            }
+        }
+        None
+    }
+
+    fn has_javadoc(&self, id: Id) -> bool {
+        self.javadoc_position(id).is_some()
+    }
+
+    // ---- classes ----
+
+    fn visit_class(&mut self, id: Id) {
+        let c = self.ast.class(id);
+        if c.implicit {
+            self.b.open(self.minus_two.clone());
+            self.add_body_declarations(&c.members, false, true);
+            self.b.close();
+            return;
+        }
+        match c.kind {
+            ClassKind::Annotation => self.visit_annotation_type(id),
+            ClassKind::Class | ClassKind::Interface => self.visit_class_declaration(id),
+            ClassKind::Enum => self.visit_enum_declaration(id),
+            ClassKind::Record => self.visit_record_declaration(id),
+        }
+    }
+
+    fn visit_annotation_type(&mut self, id: Id) {
+        let c = self.ast.class(id);
+        self.sync(id);
+        self.b.open(Self::zero());
+        self.type_declaration_modifiers(c.mods);
+        self.b.open(Self::zero());
+        self.token("@");
+        self.token("interface");
+        self.break_op(" ");
+        self.token(&c.name);
+        self.b.close();
+        self.b.close();
+        self.add_body_declarations(&c.members, true, true);
+        self.b.guess_token(";");
+    }
+
+    fn visit_class_declaration(&mut self, id: Id) {
+        let c = self.ast.class(id);
+        self.sync(id);
+        self.type_declaration_modifiers(c.mods);
+        let has_super = c.extends.is_some();
+        let has_ifaces = !c.implements.is_empty();
+        let has_permits = !c.permits.is_empty();
+        self.token(if c.kind == ClassKind::Interface {
+            "interface"
+        } else {
+            "class"
+        });
+        self.b.space();
+        self.token(&c.name);
+        if !c.tparams.is_empty() {
+            self.token("<");
+        }
+        self.b.open(self.plus_four.clone());
+        if !c.tparams.is_empty() {
+            let ind = if has_super || has_ifaces || has_permits {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            };
+            self.type_parameters_rest(&c.tparams, ind);
+        }
+        if let Some(e) = c.extends {
+            self.break_fill(" ");
+            self.token("extends");
+            self.b.space();
+            self.scan(e);
+        }
+        self.class_declaration_type_list(
+            if c.kind == ClassKind::Interface {
+                "extends"
+            } else {
+                "implements"
+            },
+            &c.implements,
+        );
+        self.class_declaration_type_list("permits", &c.permits);
+        self.b.close();
+        self.add_body_declarations(&c.members, true, true);
+        self.drop_empty_declarations();
+    }
+
+    fn class_declaration_type_list(&mut self, token: &str, types: &[Id]) {
+        if types.is_empty() {
+            return;
+        }
+        self.break_fill(" ");
+        self.b.open(if types.len() > 1 {
+            self.plus_four.clone()
+        } else {
+            Self::zero()
+        });
+        self.token(token);
+        self.b.space();
+        let mut first = true;
+        for &t in types {
+            if !first {
+                self.token(",");
+                self.break_op(" ");
+            }
+            self.scan(t);
+            first = false;
+        }
+        self.b.close();
+    }
+
+    fn visit_enum_declaration(&mut self, id: Id) {
+        let c = self.ast.class(id);
+        self.sync(id);
+        self.b.open(Self::zero());
+        self.type_declaration_modifiers(c.mods);
+        self.b.open(self.plus_four.clone());
+        self.token("enum");
+        self.break_op(" ");
+        self.token(&c.name);
+        self.b.close();
+        self.b.close();
+        if !c.implements.is_empty() {
+            self.b.open(self.plus_four.clone());
+            self.break_op(" ");
+            self.b.open(self.plus_four.clone());
+            self.token("implements");
+            self.break_op(" ");
+            self.b.open(Self::zero());
+            let mut first = true;
+            for &t in &c.implements {
+                if !first {
+                    self.token(",");
+                    self.break_fill(" ");
+                }
+                self.scan(t);
+                first = false;
+            }
+            self.b.close();
+            self.b.close();
+            self.b.close();
+        }
+        self.b.space();
+        self.token_break_trailing_comment("{", self.plus_two.clone());
+        let mut constants = Vec::new();
+        let mut members = Vec::new();
+        for &m in &c.members {
+            if matches!(self.k(m), Kind::Variable(v) if v.is_enum_constant) {
+                constants.push(m);
+            } else {
+                members.push(m);
+            }
+        }
+        if constants.is_empty() && members.is_empty() {
+            if self.b.peek_is(";") {
+                self.b.open(self.plus_two.clone());
+                self.b.forced_break();
+                self.token(";");
+                self.b.forced_break();
+                self.drop_empty_declarations();
+                self.b.close();
+                self.b.open(Self::zero());
+                self.b.forced_break();
+                self.b.blank_line_wanted(BlankLine::No);
+                self.token_i("}", self.plus_two.clone());
+                self.b.close();
+            } else {
+                self.b.open(Self::zero());
+                self.b.blank_line_wanted(BlankLine::No);
+                self.token("}");
+                self.b.close();
+            }
+        } else {
+            self.b.open(self.plus_two.clone());
+            self.b.blank_line_wanted(BlankLine::No);
+            self.b.forced_break();
+            self.b.open(Self::zero());
+            let mut first = true;
+            for &ec in &constants {
+                if !first {
+                    self.token(",");
+                    self.b.forced_break();
+                    self.b.blank_line_wanted(BlankLine::Preserve);
+                }
+                self.visit_enum_constant_declaration(ec);
+                first = false;
+            }
+            if self.b.peek_is(",") {
+                self.token(",");
+                self.b.forced_break();
+            }
+            self.b.close();
+            self.b.close();
+            if self.b.peek_is(";") {
+                self.b.open(self.plus_two.clone());
+                self.b.fence_comments();
+                self.token(";");
+                self.b.forced_break();
+                self.drop_empty_declarations();
+                self.b.close();
+            }
+            self.b.open(Self::zero());
+            self.add_body_declarations(&members, false, false);
+            self.b.forced_break();
+            self.b.blank_line_wanted(BlankLine::No);
+            self.token_i("}", self.plus_two.clone());
+            self.b.close();
+        }
+        self.b.guess_token(";");
+    }
+
+    fn visit_enum_constant_declaration(&mut self, id: Id) {
+        let v = self.ast.var(id);
+        let (_, annos) = self.ast.mods(v.mods);
+        for &a in annos {
+            self.scan(a);
+            self.b.forced_break();
+        }
+        self.token(&v.name);
+        let init = v.init.unwrap();
+        let Kind::NewClass { args, body, .. } = self.k(init) else {
+            unreachable!()
+        };
+        if args.is_empty() {
+            self.b.guess_token("(");
+            self.b.guess_token(")");
+        } else {
+            self.add_arguments(args, self.plus_four.clone());
+        }
+        if let Some(body) = body {
+            let members = &self.ast.class(*body).members;
+            self.add_body_declarations(members, true, true);
+        }
+    }
+
+    fn visit_record_declaration(&mut self, id: Id) {
+        let c = self.ast.class(id);
+        self.sync(id);
+        self.type_declaration_modifiers(c.mods);
+        let has_ifaces = !c.implements.is_empty();
+        self.token("record");
+        self.b.space();
+        self.token(&c.name);
+        if !c.tparams.is_empty() {
+            self.token("<");
+        }
+        self.b.open(self.plus_four.clone());
+        if !c.tparams.is_empty() {
+            let ind = if has_ifaces {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            };
+            self.type_parameters_rest(&c.tparams, ind);
+        }
+        self.token("(");
+        if !c.components.is_empty() {
+            self.break_fill("");
+        }
+        self.visit_formals(None, &c.components);
+        self.token(")");
+        if has_ifaces {
+            self.break_fill(" ");
+            self.b.open(if c.implements.len() > 1 {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            });
+            self.token("implements");
+            self.b.space();
+            let mut first = true;
+            for &t in &c.implements {
+                if !first {
+                    self.token(",");
+                    self.break_op(" ");
+                }
+                self.scan(t);
+                first = false;
+            }
+            self.b.close();
+        }
+        self.b.close();
+        self.add_body_declarations(&c.members, true, true);
+        self.drop_empty_declarations();
+    }
+
+    fn type_parameters_rest(&mut self, tparams: &[Id], indent: Indent) {
+        self.b.open(indent);
+        self.b.break_unified("");
+        self.b.open(Self::zero());
+        let mut first = true;
+        for &t in tparams {
+            if !first {
+                self.token(",");
+                self.break_op(" ");
+            }
+            self.scan(t);
+            first = false;
+        }
+        self.token(">");
+        self.b.close();
+        self.b.close();
+    }
+
+    fn add_body_declarations(&mut self, decls: &[Id], braces: bool, first0: bool) {
+        if decls.is_empty() {
+            if braces {
+                self.b.space();
+                self.token_break_trailing_comment("{", self.plus_two.clone());
+                self.b.blank_line_wanted(BlankLine::No);
+                self.b.open(Self::zero());
+                if self.b.peek_is(";") {
+                    self.b.open(self.plus_two.clone());
+                    self.drop_empty_declarations();
+                    self.b.close();
+                    self.b.forced_break();
+                }
+                self.token_i("}", self.plus_two.clone());
+                self.b.close();
+            }
+            return;
+        }
+        if braces {
+            self.b.space();
+            self.token_break_trailing_comment("{", self.plus_two.clone());
+            self.b.open(Self::zero());
+        }
+        self.b.open(self.plus_two.clone());
+        let mut first = first0;
+        let mut last_one_got_blank_line_before = false;
+        let mut i = 0;
+        while i < decls.len() {
+            let decl = decls[i];
+            i += 1;
+            self.drop_empty_declarations();
+            self.b.forced_break();
+            let is_var = self.ast.is_variable(decl);
+            let this_one_gets_blank_line_before = !is_var || self.has_javadoc(decl);
+            if first {
+                self.b.blank_line_wanted(BlankLine::Preserve);
+            } else if this_one_gets_blank_line_before || last_one_got_blank_line_before {
+                self.b.blank_line_wanted(BlankLine::Yes);
+            }
+            if is_var {
+                let fragments = self.variable_fragments(decls, &mut i, decl);
+                let dir = self.field_annotation_direction(self.ast.var(decl).mods);
+                self.visit_variables(&fragments, DeclKind::Field, dir);
+            } else {
+                self.scan(decl);
+            }
+            first = false;
+            last_one_got_blank_line_before = this_one_gets_blank_line_before;
+        }
+        self.drop_empty_declarations();
+        self.b.forced_break();
+        self.b.close();
+        self.b.forced_break();
+        if braces {
+            self.b.blank_line_wanted(BlankLine::No);
+            self.token_i("}", self.plus_two.clone());
+            self.b.close();
+        }
+    }
+
+    /// Collects the fragments of a multi-variable declaration (same start position).
+    fn variable_fragments(&self, list: &[Id], i: &mut usize, first: Id) -> Vec<Id> {
+        let mut v = Vec::new();
+        if self.ast.is_variable(first) {
+            let start = self.start(first);
+            v.push(first);
+            while *i < list.len() && self.ast.is_variable(list[*i]) && self.start(list[*i]) == start
+            {
+                v.push(list[*i]);
+                *i += 1;
+            }
+        }
+        v
+    }
+
+    // ---- modifiers ----
+
+    fn type_declaration_modifiers(&mut self, mods: Id) {
+        let annos = self.ast.mods(mods).1.to_vec();
+        let type_annotations = self.visit_modifiers(mods, &annos, Dir::Vertical, None);
+        self.vertical_annotations(&type_annotations);
+    }
+
+    fn vertical_annotations(&mut self, annos: &[Id]) {
+        for &a in annos {
+            self.b.forced_break();
+            self.scan(a);
+            self.b.forced_break();
+        }
+    }
+
+    fn visit_and_break_modifiers(&mut self, mods: Id, dir: Dir, decl_anno_break: Option<TagId>) {
+        let annos = self.ast.mods(mods).1.to_vec();
+        let type_annotations = self.visit_modifiers(mods, &annos, dir, decl_anno_break);
+        self.visit_annotations(&type_annotations, false, true);
+    }
+
+    fn visit_modifiers(
+        &mut self,
+        mods: Id,
+        annos: &[Id],
+        dir: Dir,
+        decl_anno_break: Option<TagId>,
+    ) -> Vec<Id> {
+        let (decl_mods, type_annos) = self.split_modifiers(mods, annos);
+        self.visit_split_modifiers(decl_mods, type_annos, dir, decl_anno_break)
+    }
+
+    fn add_break_list(&mut self, dir: Dir, tag: Option<TagId>) {
+        if dir == Dir::Vertical {
+            self.b.break_op(BreakMode::Forced, "", Indent::ZERO, tag);
+        } else {
+            self.b.break_op(BreakMode::Unified, " ", Indent::ZERO, tag);
+        }
+    }
+
+    fn add_break_fill_list(&mut self) {
+        self.b.open(Self::zero());
+        self.b.break_op(BreakMode::Fill, " ", Indent::ZERO, None);
+        self.b.close();
+    }
+
+    fn visit_split_modifiers(
+        &mut self,
+        decl_mods: Vec<AnnoOrMod<'a>>,
+        type_annos: Vec<Id>,
+        dir: Dir,
+        decl_anno_break: Option<TagId>,
+    ) -> Vec<Id> {
+        if decl_mods.is_empty() {
+            return type_annos;
+        }
+        let mut q: std::collections::VecDeque<AnnoOrMod<'a>> = decl_mods.into();
+        self.b.open(Self::zero());
+        let mut first = true;
+        let mut last_was_annotation = false;
+        while matches!(q.front(), Some(AnnoOrMod::Anno(_))) {
+            if !first {
+                self.add_break_list(dir, decl_anno_break);
+            }
+            self.format_annotation_or_modifier(&mut q);
+            first = false;
+            last_was_annotation = true;
+        }
+        self.b.close();
+        if q.is_empty() {
+            self.add_break_list(dir, decl_anno_break);
+            return type_annos;
+        }
+        if last_was_annotation {
+            self.add_break_list(dir, decl_anno_break);
+        }
+        self.b.open(Self::zero());
+        let mut first = true;
+        while !q.is_empty() {
+            if !first {
+                self.add_break_fill_list();
+            }
+            self.format_annotation_or_modifier(&mut q);
+            first = false;
+        }
+        self.b.close();
+        self.add_break_fill_list();
+        type_annos
+    }
+
+    fn format_annotation_or_modifier(&mut self, q: &mut std::collections::VecDeque<AnnoOrMod<'a>>) {
+        match q.pop_front().unwrap() {
+            AnnoOrMod::Mod(t) => {
+                self.token(&t.text);
+                if t.text == "non" {
+                    for _ in 0..2 {
+                        if let Some(AnnoOrMod::Mod(t2)) = q.pop_front() {
+                            self.token(&t2.text);
+                        }
+                    }
+                }
+            }
+            AnnoOrMod::Anno(a) => self.scan(a),
+        }
+    }
+
+    fn split_modifiers(&mut self, mods: Id, annos: &[Id]) -> (Vec<AnnoOrMod<'a>>, Vec<Id>) {
+        let (flags, _) = self.ast.mods(mods);
+        if annos.is_empty() && !is_modifier(self.b.peek_token().unwrap_or(""), flags) {
+            return (Vec::new(), Vec::new());
+        }
+        let ranges: Vec<(usize, usize)> = annos
+            .iter()
+            .map(|&a| (self.start(a), self.end(a)))
+            .collect();
+        let in_anno = |p: usize| ranges.iter().any(|&(s, e)| s <= p && p < e);
+        let toks = self.b.peek_tokens(self.start(mods), |t| {
+            in_anno(t.position) || is_modifier(&t.text, flags)
+        });
+        let mut all: Vec<(usize, AnnoOrMod<'a>)> = Vec::new();
+        for t in toks {
+            if !in_anno(t.position) {
+                all.push((t.position, AnnoOrMod::Mod(t)));
+            }
+        }
+        for &a in annos {
+            all.push((self.start(a), AnnoOrMod::Anno(a)));
+        }
+        all.sort_by_key(|(p, _)| *p);
+        let modifiers: Vec<AnnoOrMod<'a>> = all.into_iter().map(|(_, m)| m).collect();
+        let mut idx = modifiers.len() as i64 - 1;
+        let mut type_annos = Vec::new();
+        while idx >= 0 {
+            match modifiers[idx as usize] {
+                AnnoOrMod::Anno(a) if self.is_type_annotation(a) => type_annos.push(a),
+                _ => break,
+            }
+            idx -= 1;
+        }
+        type_annos.reverse();
+        (modifiers[..(idx + 1) as usize].to_vec(), type_annos)
+    }
+
+    fn is_type_annotation(&self, a: Id) -> bool {
+        let Kind::Annotation { ty, .. } = self.k(a) else {
+            return false;
+        };
+        match self.k(*ty) {
+            Kind::Ident { name } => self.type_annotation_simple_names.contains(name),
+            _ => false,
+        }
+    }
+
+    // ---- imports ----
+
+    fn visit_import(&mut self, id: Id) {
+        let Kind::Import {
+            is_static,
+            is_module,
+            name,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        // checkForTypeAnnotation
+        let simple = match self.k(*name) {
+            Kind::Ident { name } => name.as_str(),
+            Kind::Select { name, .. } => name.as_str(),
+            _ => "",
+        };
+        let qualified = self.qualified_name(*name);
+        if TYPE_ANNOTATIONS.contains(&qualified.as_str())
+            && qualified.ends_with(&format!(".{simple}"))
+        {
+            self.type_annotation_simple_names.insert(simple.to_string());
+        }
+        self.sync(id);
+        self.token("import");
+        self.b.space();
+        if *is_module {
+            self.token("module");
+            self.b.space();
+        }
+        if *is_static {
+            self.token("static");
+            self.b.space();
+        }
+        self.visit_name(*name);
+        self.token(";");
+    }
+
+    fn qualified_name(&self, id: Id) -> String {
+        match self.k(id) {
+            Kind::Ident { name } => name.clone(),
+            Kind::Select { expr, name } => format!("{}.{}", self.qualified_name(*expr), name),
+            _ => String::new(),
+        }
+    }
+
+    fn visit_name(&mut self, id: Id) {
+        let mut stack = Vec::new();
+        let mut node = id;
+        while let Kind::Select { expr, name } = self.k(node) {
+            stack.push(name.as_str());
+            node = *expr;
+        }
+        if let Kind::Ident { name } = self.k(node) {
+            stack.push(name.as_str());
+        }
+        stack.reverse();
+        let mut first = true;
+        for n in stack {
+            if !first {
+                self.token(".");
+            }
+            self.token(n);
+            first = false;
+        }
+    }
+
+    // ---- modules ----
+
+    fn visit_module(&mut self, id: Id) {
+        let Kind::Module {
+            annos,
+            open,
+            name,
+            directives,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        for &a in annos {
+            self.scan(a);
+            self.b.forced_break();
+        }
+        if *open {
+            self.token("open");
+            self.b.space();
+        }
+        self.token("module");
+        self.b.space();
+        self.scan(*name);
+        self.b.space();
+        if directives.is_empty() {
+            self.token_break_trailing_comment("{", self.plus_two.clone());
+            self.b.blank_line_wanted(BlankLine::No);
+            self.token_i("}", self.plus_two.clone());
+        } else {
+            self.b.open(self.plus_two.clone());
+            self.token("{");
+            self.b.forced_break();
+            let mut previous: Option<std::mem::Discriminant<Kind>> = None;
+            for &d in directives {
+                let disc = std::mem::discriminant(self.k(d));
+                let yes = previous.map(|p| p != disc).unwrap_or(false);
+                self.b
+                    .blank_line_wanted(if yes { BlankLine::Yes } else { BlankLine::No });
+                self.b.forced_break();
+                self.scan(d);
+                previous = Some(disc);
+            }
+            self.b.close();
+            self.b.forced_break();
+            self.token("}");
+        }
+    }
+
+    fn visit_directive(&mut self, name: &str, sep: &str, expr: Id, items: Option<&[Id]>) {
+        self.token(name);
+        self.b.space();
+        self.scan(expr);
+        if let Some(items) = items {
+            self.b.open(self.plus_four.clone());
+            self.b.space();
+            self.token(sep);
+            self.b.forced_break();
+            let mut first = true;
+            for &i in items {
+                if !first {
+                    self.token(",");
+                    self.b.forced_break();
+                }
+                self.scan(i);
+                first = false;
+            }
+            self.token(";");
+            self.b.close();
+        } else {
+            self.token(";");
+        }
+    }
+
+    // ---- annotations ----
+
+    fn visit_annotations(&mut self, annos: &[Id], break_before: bool, break_after: bool) {
+        if annos.is_empty() {
+            return;
+        }
+        if break_before {
+            self.break_fill(" ");
+        }
+        let mut first = true;
+        for &a in annos {
+            if !first {
+                self.break_fill(" ");
+            }
+            self.scan(a);
+            first = false;
+        }
+        if break_after {
+            self.break_fill(" ");
+        }
+    }
+
+    fn visit_annotation(&mut self, id: Id) {
+        self.sync(id);
+        let Kind::Annotation { ty, args } = self.k(id) else {
+            unreachable!()
+        };
+        // visitSingleMemberAnnotation
+        if args.len() == 1 && !matches!(self.k(args[0]), Kind::Assign { .. }) {
+            let value = args[0];
+            let is_array = matches!(self.k(value), Kind::NewArray { .. });
+            self.b.open(if is_array {
+                Self::zero()
+            } else {
+                self.plus_four.clone()
+            });
+            self.token("@");
+            self.scan(*ty);
+            self.token("(");
+            if !is_array {
+                self.b.break_unified("");
+            }
+            self.scan(value);
+            self.b.close();
+            self.token(")");
+            return;
+        }
+        self.b.open(Self::zero());
+        self.token("@");
+        self.scan(*ty);
+        if !args.is_empty() {
+            self.b.open(self.plus_four.clone());
+            self.token("(");
+            self.b.break_unified("");
+            let has_array_initializer = args.iter().any(|&a| self.is_array_value(a));
+            let mut first = true;
+            for &a in args {
+                if !first {
+                    self.token(",");
+                    if has_array_initializer {
+                        self.b.forced_break();
+                    } else {
+                        self.break_op(" ");
+                    }
+                }
+                if let Kind::Assign { lhs, rhs } = self.k(a) {
+                    let is_array = matches!(self.k(*rhs), Kind::NewArray { .. });
+                    self.sync(a);
+                    self.b.open(if is_array {
+                        Self::zero()
+                    } else {
+                        self.plus_four.clone()
+                    });
+                    self.scan(*lhs);
+                    self.b.space();
+                    self.token("=");
+                    if is_array {
+                        self.b.space();
+                    } else {
+                        self.break_op(" ");
+                    }
+                    self.scan(*rhs);
+                    self.b.close();
+                } else {
+                    self.scan(a);
+                }
+                first = false;
+            }
+            self.token(")");
+            self.b.close();
+            self.b.close();
+            return;
+        } else if self.b.peek_is("(") {
+            self.token("(");
+            self.token(")");
+        }
+        self.b.close();
+    }
+
+    fn is_array_value(&self, a: Id) -> bool {
+        match self.k(a) {
+            Kind::Assign { rhs, .. } => matches!(self.k(*rhs), Kind::NewArray { elem: None, .. }),
+            _ => false,
+        }
+    }
+
+    // ---- arrays ----
+
+    fn has_only_short_items(&self, exprs: &[Id]) -> bool {
+        for &e in exprs {
+            let s = self.start(e);
+            let len = self.end(e) - s;
+            if self.b.actual_size(s, len) >= MAX_ITEM_LENGTH_FOR_FILLING {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// DimensionHelpers.extractDims: the base type and the annotations of each dimension.
+    fn extract_dims(&self, node: Id, sorted: bool) -> (Option<Id>, Vec<Vec<Id>>) {
+        let mut dims: std::collections::VecDeque<Vec<Id>> = std::collections::VecDeque::new();
+        let base = self.extract_dims_rec(&mut dims, node);
+        let mut dims: Vec<Vec<Id>> = dims.into();
+        if sorted {
+            // reorderBySourcePosition
+            let mut last_annotation: i64 = -1;
+            let mut last_pos: i64 = -1;
+            for (idx, dim) in dims.iter().enumerate() {
+                if let Some(&first) = dim.first() {
+                    let pos = self.start(first) as i64;
+                    if pos < last_pos {
+                        let k = (last_annotation + 1) as usize;
+                        let n = dims.len().max(1);
+                        dims.rotate_left(k % n);
+                        return (Some(base), dims);
+                    }
+                    last_pos = pos;
+                    last_annotation = idx as i64;
+                }
+            }
+        }
+        (Some(base), dims)
+    }
+
+    fn extract_dims_rec(&self, dims: &mut std::collections::VecDeque<Vec<Id>>, node: Id) -> Id {
+        match self.k(node) {
+            Kind::ArrayType { elem } => self.extract_dims_rec(dims, *elem),
+            Kind::AnnotatedType { annos, underlying } => {
+                if !matches!(self.k(*underlying), Kind::ArrayType { .. }) {
+                    return node;
+                }
+                let n = self.extract_dims_rec(dims, *underlying);
+                dims.push_front(annos.clone());
+                n
+            }
+            _ => node,
+        }
+    }
+
+    fn visit_annotated_array_type(&mut self, id: Id) {
+        let (base, dims) = self.extract_dims(id, true);
+        self.b.open(self.plus_four.clone());
+        self.scan_opt(base);
+        let mut dims: std::collections::VecDeque<Vec<Id>> = dims.into();
+        self.maybe_add_dims(&mut std::collections::VecDeque::new(), &mut dims);
+        self.b.close();
+    }
+
+    fn maybe_add_dims(
+        &mut self,
+        dim_exprs: &mut std::collections::VecDeque<Id>,
+        annotations: &mut std::collections::VecDeque<Vec<Id>>,
+    ) {
+        let mut last_was_annotation = false;
+        while let Some(t) = self.b.peek_token() {
+            match t {
+                "@" => {
+                    let Some(dim_annos) = annotations.pop_front() else {
+                        return;
+                    };
+                    if dim_annos.is_empty() {
+                        continue;
+                    }
+                    self.break_fill(" ");
+                    self.visit_annotations(&dim_annos, false, false);
+                    last_was_annotation = true;
+                }
+                "[" => {
+                    if last_was_annotation {
+                        self.break_fill(" ");
+                    } else {
+                        self.break_fill("");
+                    }
+                    self.token("[");
+                    if self.b.peek_token() != Some("]") {
+                        if let Some(e) = dim_exprs.pop_front() {
+                            self.scan(e);
+                        }
+                    }
+                    self.token("]");
+                    last_was_annotation = false;
+                }
+                "." => {
+                    if self.b.peek_token_at(1) != Some(".") || self.b.peek_token_at(2) != Some(".")
+                    {
+                        return;
+                    }
+                    if last_was_annotation {
+                        self.break_fill(" ");
+                    } else {
+                        self.break_fill("");
+                    }
+                    self.b.op("...");
+                    last_was_annotation = false;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    // ---- statements ----
+
+    fn visit_block(
+        &mut self,
+        id: Id,
+        collapse_empty: bool,
+        allow_leading_blank: bool,
+        allow_trailing_blank: bool,
+    ) {
+        self.sync(id);
+        let Kind::Block { is_static, stmts } = self.k(id) else {
+            unreachable!()
+        };
+        if *is_static {
+            self.token("static");
+            self.b.space();
+        }
+        if collapse_empty && stmts.is_empty() {
+            if self.b.peek_is(";") {
+                self.token(";");
+            } else {
+                self.token_break_trailing_comment("{", self.plus_two.clone());
+                self.b.blank_line_wanted(BlankLine::No);
+                self.token_i("}", self.plus_two.clone());
+            }
+        } else {
+            self.b.open(Self::zero());
+            self.b.open(self.plus_two.clone());
+            self.token_break_trailing_comment("{", self.plus_two.clone());
+            self.b.blank_line_wanted(if allow_leading_blank {
+                BlankLine::Preserve
+            } else {
+                BlankLine::No
+            });
+            self.visit_statements(stmts);
+            self.b.close();
+            self.b.forced_break();
+            self.b.close();
+            self.b.blank_line_wanted(if allow_trailing_blank {
+                BlankLine::Preserve
+            } else {
+                BlankLine::No
+            });
+            self.token_i("}", self.plus_two.clone());
+        }
+    }
+
+    fn visit_statements(&mut self, stmts: &[Id]) {
+        let mut first = true;
+        self.drop_empty_declarations();
+        let mut i = 0;
+        while i < stmts.len() {
+            let tree = stmts[i];
+            i += 1;
+            self.b.forced_break();
+            if !first {
+                self.b.blank_line_wanted(BlankLine::Preserve);
+            }
+            first = false;
+            let fragments = self.variable_fragments(stmts, &mut i, tree);
+            if !fragments.is_empty() {
+                let dir =
+                    self.can_local_have_horizontal_annotations(self.ast.var(fragments[0]).mods);
+                self.visit_variables(&fragments, DeclKind::None, dir);
+            } else {
+                self.scan(tree);
+            }
+        }
+    }
+
+    // ---- lambdas ----
+
+    // ---- methods ----
+
+    fn visit_method(&mut self, id: Id) {
+        self.sync(id);
+        let m = self.ast.method(id);
+        let all_annos = self.ast.mods(m.mods).1;
+        let mut annotations: &[Id] = all_annos;
+        let mut return_type_annotations: Vec<Id> = Vec::new();
+        let is_record_constructor = m.compact_ctor;
+        if !m.tparams.is_empty() && !annotations.is_empty() {
+            let tp_start = self.start(m.tparams[0]);
+            for i in 0..annotations.len() {
+                if self.start(annotations[i]) > tp_start {
+                    return_type_annotations = annotations[i..].to_vec();
+                    annotations = &annotations[..i];
+                    break;
+                }
+            }
+        }
+        let annotations = annotations.to_vec();
+        let mut type_annotations = self.visit_modifiers(m.mods, &annotations, Dir::Vertical, None);
+        if m.tparams.is_empty() && m.ret.is_some() {
+            return_type_annotations = std::mem::take(&mut type_annotations);
+        }
+        let mut base_return_type = None;
+        let mut dims: Option<std::collections::VecDeque<Vec<Id>>> = None;
+        if let Some(r) = m.ret {
+            let (base, d) = self.extract_dims(r, true);
+            base_return_type = base;
+            dims = Some(d.into());
+        } else {
+            self.vertical_annotations(&type_annotations);
+            type_annotations = Vec::new();
+        }
+        self.b.open(self.plus_four.clone());
+        let break_before_name = self.gen_sym();
+        let break_before_type = self.gen_sym();
+        self.b.open(Self::zero());
+        {
+            let mut after_first = false;
+            if !type_annotations.is_empty() {
+                self.visit_annotations(&type_annotations, false, false);
+                after_first = true;
+            }
+            if !m.tparams.is_empty() {
+                if after_first {
+                    self.break_fill(" ");
+                }
+                self.token("<");
+                self.type_parameters_rest(&m.tparams, self.plus_four.clone());
+                after_first = true;
+            }
+            let mut opened = false;
+            if let Some(base) = base_return_type {
+                if after_first {
+                    self.b
+                        .break_op(BreakMode::Fill, " ", Indent::ZERO, Some(break_before_type));
+                } else {
+                    after_first = true;
+                }
+                self.b.open(Indent::make_if(
+                    break_before_type,
+                    &self.plus_four,
+                    &Indent::ZERO,
+                ));
+                opened = true;
+                self.b.open(Self::zero());
+                if !return_type_annotations.is_empty() {
+                    self.visit_annotations(&return_type_annotations, false, false);
+                    self.break_op(" ");
+                }
+                self.scan(base);
+                if let Some(d) = dims.as_mut() {
+                    self.maybe_add_dims(&mut std::collections::VecDeque::new(), d);
+                }
+                self.b.close();
+            }
+            if after_first {
+                self.b
+                    .break_op(BreakMode::Fill, " ", Indent::ZERO, Some(break_before_name));
+            }
+            if !opened {
+                self.b.open(Self::zero());
+            }
+            let name = if m.name == "<init>" {
+                self.b.peek_token().unwrap_or("").to_string()
+            } else {
+                m.name.clone()
+            };
+            self.token(&name);
+            if !is_record_constructor {
+                self.token("(");
+            }
+            self.b.close();
+        }
+        self.b.close();
+        self.b.open(Indent::make_if(
+            break_before_name,
+            &self.plus_four,
+            &Indent::ZERO,
+        ));
+        self.b.open(Indent::make_if(
+            break_before_type,
+            &self.plus_four,
+            &Indent::ZERO,
+        ));
+        self.b.open(Self::zero());
+        {
+            if !is_record_constructor {
+                if !m.params.is_empty() || m.receiver.is_some() {
+                    self.break_fill("");
+                    self.visit_formals(m.receiver, &m.params);
+                }
+                self.token(")");
+            }
+            if let Some(d) = dims.as_mut() {
+                self.maybe_add_dims(&mut std::collections::VecDeque::new(), d);
+            }
+            if !m.throws.is_empty() {
+                self.break_fill(" ");
+                self.b.open(self.plus_four.clone());
+                self.token("throws");
+                self.break_fill(" ");
+                let mut first = true;
+                for &t in &m.throws {
+                    if !first {
+                        self.token(",");
+                        self.break_op(" ");
+                    }
+                    self.scan(t);
+                    first = false;
+                }
+                self.b.close();
+            }
+            if let Some(dv) = m.default {
+                self.b.space();
+                self.token("default");
+                if matches!(self.k(dv), Kind::NewArray { .. }) {
+                    self.b.open(self.minus_four.clone());
+                    self.b.space();
+                    self.scan(dv);
+                    self.b.close();
+                } else {
+                    self.b.open(Self::zero());
+                    self.break_fill(" ");
+                    self.scan(dv);
+                    self.b.close();
+                }
+            }
+        }
+        self.b.close();
+        self.b.close();
+        self.b.close();
+        if m.body.is_none() {
+            self.token(";");
+        } else {
+            self.b.space();
+            self.b.token_full(
+                "{",
+                true,
+                self.plus_two.clone(),
+                Some(self.plus_two.clone()),
+                None,
+            );
+        }
+        self.b.close();
+        if let Some(body) = m.body {
+            let Kind::Block { stmts, .. } = self.k(body) else {
+                unreachable!()
+            };
+            if stmts.is_empty() {
+                self.b.blank_line_wanted(BlankLine::No);
+            } else {
+                self.b.open(self.plus_two.clone());
+                self.b.forced_break();
+                self.b.blank_line_wanted(BlankLine::Preserve);
+                self.visit_statements(stmts);
+                self.b.close();
+                self.b.forced_break();
+                self.b.blank_line_wanted(BlankLine::No);
+            }
+            self.token_i("}", self.plus_two.clone());
+        }
+    }
+
+    fn visit_formals(&mut self, receiver: Option<Id>, params: &[Id]) {
+        if receiver.is_none() && params.is_empty() {
+            return;
+        }
+        self.b.open(Self::zero());
+        let mut first = true;
+        if let Some(r) = receiver {
+            let v = self.ast.var(r);
+            self.declare_one(
+                DeclKind::Parameter,
+                Dir::Horizontal,
+                Some(v.mods),
+                v.ty,
+                &v.name,
+                "",
+                "",
+                None,
+                if !params.is_empty() { Some(",") } else { None },
+                v.name_expr,
+                None,
+            );
+            first = false;
+        }
+        for (i, &p) in params.iter().enumerate() {
+            if !first {
+                self.break_op(" ");
+            }
+            self.visit_to_declare(
+                DeclKind::Parameter,
+                Dir::Horizontal,
+                p,
+                None,
+                "=",
+                if i < params.len() - 1 {
+                    Some(",")
+                } else {
+                    None
+                },
+            );
+            first = false;
+        }
+        self.b.close();
+    }
+
+    fn visit_to_declare(
+        &mut self,
+        kind: DeclKind,
+        dir: Dir,
+        node: Id,
+        initializer: Option<Id>,
+        equals: &str,
+        trailing: Option<&str>,
+    ) {
+        self.sync(node);
+        let v = self.ast.var(node);
+        let (type_with_dims, ty) = match v.ty {
+            Some(t) => {
+                let (base, dims) = self.extract_dims(t, true);
+                (Some((base, dims)), base)
+            }
+            None => (None, None),
+        };
+        self.declare_one(
+            kind,
+            dir,
+            Some(v.mods),
+            ty,
+            &v.name,
+            "",
+            equals,
+            initializer,
+            trailing,
+            None,
+            type_with_dims,
+        );
+    }
+
+    // ---- variables ----
+
+    fn visit_variables(&mut self, fragments: &[Id], kind: DeclKind, dir: Dir) {
+        if fragments.len() == 1 {
+            let f = fragments[0];
+            let v = self.ast.var(f);
+            let twd = v.ty.map(|t| self.extract_dims(t, true));
+            self.declare_one(
+                kind,
+                dir,
+                Some(v.mods),
+                v.ty,
+                &v.name,
+                "",
+                "=",
+                v.init,
+                Some(";"),
+                None,
+                twd,
+            );
+        } else {
+            self.declare_many(fragments, dir);
+        }
+    }
+
+    fn can_local_have_horizontal_annotations(&self, mods: Id) -> Dir {
+        let annos = self.ast.mods(mods).1;
+        let mut parameterless = 0;
+        for &a in annos {
+            if let Kind::Annotation { args, .. } = self.k(a) {
+                if args.is_empty() {
+                    parameterless += 1;
+                }
+            }
+        }
+        if parameterless <= 1 && parameterless == annos.len() {
+            Dir::Horizontal
+        } else {
+            Dir::Vertical
+        }
+    }
+
+    fn field_annotation_direction(&self, mods: Id) -> Dir {
+        for &a in self.ast.mods(mods).1 {
+            if let Kind::Annotation { args, .. } = self.k(a) {
+                if !args.is_empty() {
+                    return Dir::Vertical;
+                }
+            }
+        }
+        Dir::Horizontal
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn declare_one(
+        &mut self,
+        kind: DeclKind,
+        dir: Dir,
+        modifiers: Option<Id>,
+        ty: Option<Id>,
+        name: &str,
+        op: &str,
+        equals: &str,
+        initializer: Option<Id>,
+        trailing: Option<&str>,
+        receiver_expression: Option<Id>,
+        type_with_dims: Option<(Option<Id>, Vec<Vec<Id>>)>,
+    ) -> i32 {
+        let type_break = self.gen_sym();
+        let vertical_annotation_break = self.gen_sym();
+        let is_field = kind == DeclKind::Field;
+        if is_field {
+            self.b
+                .blank_line_wanted(BlankLine::Conditional(vec![vertical_annotation_break]));
+        }
+        let mut dims: std::collections::VecDeque<Vec<Id>> = match &type_with_dims {
+            Some((_, d)) => d.clone().into(),
+            None => std::collections::VecDeque::new(),
+        };
+        let mut base_dims = 0;
+        let (decl_mods, type_annos) = match modifiers {
+            Some(m) => {
+                let annos = self.ast.mods(m).1.to_vec();
+                self.split_modifiers(m, &annos)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let has_decl_annotation = decl_mods.iter().any(|m| matches!(m, AnnoOrMod::Anno(_)));
+        self.b
+            .open(if kind == DeclKind::Parameter && has_decl_annotation {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            });
+        {
+            let annotations = self.visit_split_modifiers(
+                decl_mods,
+                type_annos,
+                dir,
+                Some(vertical_annotation_break),
+            );
+            let is_var = self.b.peek_token() == Some("var")
+                && (name != "var" || self.b.peek_token_at(1) == Some("var"));
+            let has_type = ty.is_some() || is_var;
+            self.b.open(if has_type {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            });
+            {
+                self.b.open(Self::zero());
+                {
+                    self.b.open(Self::zero());
+                    {
+                        self.visit_annotations(&annotations, false, true);
+                        if is_var {
+                            self.token("var");
+                        } else if let Some((Some(node), _)) = &type_with_dims {
+                            self.scan(*node);
+                            let total = dims.len();
+                            self.b.open(self.plus_four.clone());
+                            self.maybe_add_dims(&mut std::collections::VecDeque::new(), &mut dims);
+                            self.b.close();
+                            base_dims = (total - dims.len()) as i32;
+                        } else {
+                            self.scan_opt(ty);
+                        }
+                    }
+                    self.b.close();
+                    if has_type {
+                        self.b
+                            .break_op(BreakMode::Fill, " ", Indent::ZERO, Some(type_break));
+                    }
+                    self.b
+                        .open(Indent::make_if(type_break, &self.plus_four, &Indent::ZERO));
+                    if let Some(r) = receiver_expression {
+                        self.scan(r);
+                    } else {
+                        self.variable_name(name);
+                    }
+                    self.b.op(op);
+                }
+                self.maybe_add_dims(&mut std::collections::VecDeque::new(), &mut dims);
+                self.b.close();
+            }
+            self.b.close();
+            if let Some(init) = initializer {
+                self.b.space();
+                self.token(equals);
+                if matches!(self.k(init), Kind::NewArray { elem: None, .. }) {
+                    self.b.open(self.minus_four.clone());
+                    self.b.space();
+                    // accept() does not update the tree path.
+                    self.visit(init);
+                    self.b.close();
+                } else {
+                    self.b
+                        .open(Indent::make_if(type_break, &self.plus_four, &Indent::ZERO));
+                    self.break_fill(" ");
+                    self.scan(init);
+                    self.b.close();
+                }
+            }
+            if let Some(t) = trailing {
+                if self.b.peek_is(t) {
+                    self.b.guess_token(t);
+                }
+            }
+            self.b.close();
+        }
+        self.b.close();
+        if is_field {
+            self.b
+                .blank_line_wanted(BlankLine::Conditional(vec![vertical_annotation_break]));
+        }
+        base_dims
+    }
+
+    fn variable_name(&mut self, name: &str) {
+        if name.is_empty() {
+            self.token("_");
+        } else {
+            self.token(name);
+        }
+    }
+
+    fn declare_many(&mut self, fragments: &[Id], dir: Dir) {
+        self.b.open(Self::zero());
+        let first_var = self.ast.var(fragments[0]);
+        let mods = first_var.mods;
+        let ty = first_var.ty.unwrap();
+        self.visit_and_break_modifiers(mods, dir, None);
+        self.b.open(self.plus_four.clone());
+        self.b.open(Self::zero());
+        let (base, dims0) = self.extract_dims(ty, true);
+        let mut dims: std::collections::VecDeque<Vec<Id>> = dims0.into();
+        self.scan_opt(base);
+        let total = dims.len();
+        self.maybe_add_dims(&mut std::collections::VecDeque::new(), &mut dims);
+        let base_dims = total - dims.len();
+        let mut first = true;
+        for &f in fragments {
+            if !first {
+                self.token(",");
+            }
+            let fv = self.ast.var(f);
+            let fdims = if first {
+                self.extract_dims(fv.ty.unwrap(), true).1
+            } else {
+                let d = self.extract_dims(fv.ty.unwrap(), false).1;
+                if base_dims > 0 {
+                    d[..d.len() - base_dims].to_vec()
+                } else {
+                    d
+                }
+            };
+            let mut dims: std::collections::VecDeque<Vec<Id>> = fdims.into();
+            self.break_op(" ");
+            self.b.open(Self::zero());
+            self.maybe_add_dims(&mut std::collections::VecDeque::new(), &mut dims);
+            self.variable_name(&fv.name);
+            self.maybe_add_dims(&mut std::collections::VecDeque::new(), &mut dims);
+            if let Some(init) = fv.init {
+                self.b.space();
+                self.token("=");
+                self.b.open(self.plus_four.clone());
+                self.break_op(" ");
+                self.scan(init);
+                self.b.close();
+            }
+            self.b.close();
+            if first {
+                self.b.close();
+            }
+            first = false;
+        }
+        self.b.close();
+        self.token(";");
+        self.b.close();
+    }
+
+    // ---- expressions ----
+
+    fn visit_literal(&mut self, id: Id) {
+        self.sync(id);
+        let mut source = self.source(id);
+        if source.starts_with("\"\"\"") {
+            self.visit_text_block(source);
+            return;
+        }
+        if source.starts_with('-') {
+            self.token("-");
+            source = text::java_trim(&source[1..]);
+        }
+        self.token(source);
+    }
+
+    fn visit_text_block(&mut self, source: &str) {
+        let initial_lines = java_lines(source);
+        let joined = initial_lines[1..].join("\n");
+        let stripped = strip_indent(&joined);
+        let stripped_lines = java_lines(&stripped);
+        let last_line = stripped_lines.last().cloned().unwrap_or_default();
+        let deindent = jlen(strip_trailing(initial_lines.last().unwrap())) == jlen(&last_line);
+        if deindent {
+            let n = (i32::MIN / self.im).wrapping_mul(self.im);
+            self.b.break_indent(Indent::Const(n));
+        }
+        let mut lines = vec![strip_trailing(&initial_lines[0]).to_string()];
+        if !stripped_lines.is_empty() {
+            lines.extend(stripped_lines[..stripped_lines.len() - 1].iter().cloned());
+        }
+        let without = strip_trailing(&last_line[..last_line.len() - 3]).to_string();
+        if !without.is_empty() {
+            lines.push(format!("{without}\\"));
+        }
+        lines.push("\"\"\"".to_string());
+        self.b.multiline_token(source, lines);
+    }
+
+    fn method_name(&self, call: Id) -> &'a str {
+        let Kind::MethodCall { select, .. } = self.k(call) else {
+            unreachable!()
+        };
+        match self.k(*select) {
+            Kind::Select { name, .. } => name,
+            Kind::Ident { name } => name,
+            _ => "",
+        }
+    }
+
+    fn method_receiver(&self, call: Id) -> Option<Id> {
+        let Kind::MethodCall { select, .. } = self.k(call) else {
+            unreachable!()
+        };
+        match self.k(*select) {
+            Kind::Select { expr, .. } => Some(*expr),
+            _ => None,
+        }
+    }
+
+    fn array_base(&self, mut e: Id) -> Id {
+        while let Kind::ArrayAccess { expr, .. } = self.k(e) {
+            e = *expr;
+        }
+        e
+    }
+
+    fn array_indices(&self, mut e: Id) -> Vec<Id> {
+        let mut v = Vec::new();
+        while let Kind::ArrayAccess { expr, index } = self.k(e) {
+            v.push(*index);
+            e = *expr;
+        }
+        v
+    }
+
+    fn visit_dot(&mut self, node0: Id) {
+        let mut node = Some(node0);
+        let mut stack: std::collections::VecDeque<Id> = std::collections::VecDeque::new();
+        loop {
+            let n = node.unwrap();
+            stack.push_front(n);
+            let base = self.array_base(n);
+            match self.k(base) {
+                Kind::Select { expr, .. } => node = Some(*expr),
+                Kind::MethodCall { .. } => node = self.method_receiver(base),
+                Kind::Ident { .. } => {
+                    node = None;
+                    break;
+                }
+                _ => {
+                    node = Some(stack.pop_front().unwrap());
+                    break;
+                }
+            }
+            if node.is_none() {
+                break;
+            }
+        }
+        let items: Vec<Id> = stack.iter().copied().collect();
+        let mut need_dot = false;
+        if let Some(n) = node {
+            let nb = self.array_base(n);
+            if matches!(self.k(nb), Kind::NewClass { body: Some(_), .. }) {
+                self.b.open(Self::zero());
+                self.scan(nb);
+                self.token(".");
+            } else {
+                self.b.open(self.plus_four.clone());
+                self.scan(nb);
+                self.b.break_unified("");
+                need_dot = true;
+            }
+            let indices = self.array_indices(n);
+            self.format_array_indices(indices);
+            if stack.is_empty() {
+                self.b.close();
+                return;
+            }
+        }
+        self.visit_regular_dot(&items, need_dot);
+        if node.is_some() {
+            self.b.close();
+        }
+    }
+
+    fn visit_regular_dot(&mut self, items: &[Id], mut need_dot: bool) {
+        let trailing_dereferences = items.len() > 1;
+        let need_dot0 = need_dot;
+        if !need_dot0 {
+            self.b.open(self.plus_four.clone());
+        }
+        let min_length = self.im * 4;
+        let mut length = if need_dot0 { min_length } else { 0 };
+        for &e in items {
+            if need_dot {
+                if length > min_length {
+                    self.b.break_unified("");
+                }
+                self.token(".");
+                length += 1;
+            }
+            let tyarg_tag = self.gen_sym();
+            self.dot_expression_up_to_args(e, Some(tyarg_tag));
+            let tyarg_indent = Indent::make_if(tyarg_tag, &self.plus_four, &Indent::ZERO);
+            let indent = if trailing_dereferences || need_dot {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            };
+            self.dot_expression_args_and_paren(e, tyarg_indent, indent);
+            length += self.length(e);
+            need_dot = true;
+        }
+        if !need_dot0 {
+            self.b.close();
+        }
+    }
+
+    fn dot_expression_up_to_args(&mut self, e: Id, tyarg_tag: Option<TagId>) {
+        let e = self.array_base(e);
+        match self.k(e) {
+            Kind::Select { name, .. } => self.token(name),
+            Kind::MethodCall { targs, .. } => {
+                if !targs.is_empty() {
+                    self.b.open(self.plus_four.clone());
+                    self.add_type_arguments(targs, Self::zero());
+                    self.b
+                        .break_op(BreakMode::Unified, "", Indent::ZERO, tyarg_tag);
+                    self.b.close();
+                }
+                let n = self.method_name(e);
+                self.token(n);
+            }
+            Kind::Ident { name } => self.token(name),
+            _ => self.scan(e),
+        }
+    }
+
+    fn dot_expression_args_and_paren(&mut self, e: Id, tyarg_indent: Indent, indent: Indent) {
+        let indices = self.array_indices(e);
+        let e = self.array_base(e);
+        if let Kind::MethodCall { args, .. } = self.k(e) {
+            self.b.open(tyarg_indent);
+            self.add_arguments(args, indent);
+            self.b.close();
+        }
+        self.format_array_indices(indices);
+    }
+
+    fn format_array_indices(&mut self, mut indices: Vec<Id>) {
+        if indices.is_empty() {
+            return;
+        }
+        self.b.open(Self::zero());
+        while let Some(i) = indices.pop() {
+            self.token("[");
+            self.break_fill("");
+            self.scan(i);
+            self.token("]");
+        }
+        self.b.close();
+    }
+
+    fn add_type_arguments(&mut self, targs: &[Id], indent: Indent) {
+        if targs.is_empty() {
+            return;
+        }
+        self.token("<");
+        self.b.open(indent);
+        self.b.fence_comments();
+        let mut first = true;
+        for &t in targs {
+            if !first {
+                self.token(",");
+                self.break_fill(" ");
+            }
+            self.scan(t);
+            first = false;
+        }
+        self.b.close();
+        self.token(">");
+    }
+
+    fn add_arguments(&mut self, args: &[Id], indent: Indent) {
+        self.b.open(indent);
+        self.token("(");
+        if !args.is_empty() {
+            self.b.break_unified("");
+            self.arg_list(args);
+        }
+        self.token(")");
+        self.b.close();
+    }
+
+    fn arg_list(&mut self, args: &[Id]) {
+        self.b.open(Self::zero());
+        let mode = if self.has_only_short_items(args) {
+            BreakMode::Fill
+        } else {
+            BreakMode::Unified
+        };
+        let mut first = true;
+        for &a in args {
+            if !first {
+                self.token(",");
+                self.b.break_op(mode, " ", Indent::ZERO, None);
+            }
+            self.scan(a);
+            first = false;
+        }
+        self.b.close();
+    }
+}
+
+fn is_modifier(token: &str, flags: u32) -> bool {
+    if flags == 0 {
+        return false;
+    }
+    let f = match token {
+        "sealed" => flags::SEALED | flags::NON_SEALED,
+        "non" | "-" => flags::NON_SEALED,
+        _ => flags::from_keyword(token),
+    };
+    f != 0 && flags & f != 0
+}
+
+/// Java `String.lines()`.
+pub fn java_lines(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = text::lines_with_terminators(s)
+        .into_iter()
+        .map(|l| {
+            let n = text::line_ending(l).map(|e| e.len()).unwrap_or(0);
+            l[..l.len() - n].to_string()
+        })
+        .collect();
+    if v.is_empty() && !s.is_empty() {
+        v.push(s.to_string());
+    }
+    v
+}
+
+fn is_jws(c: char) -> bool {
+    text::is_java_whitespace(c)
+}
+
+pub fn strip_trailing(s: &str) -> &str {
+    s.trim_end_matches(is_jws)
+}
+
+/// Java `String.stripIndent()`.
+pub fn strip_indent(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let last = s.chars().last().unwrap();
+    let opt_out = last == '\n' || last == '\r';
+    let lines = java_lines(s);
+    let outdent = if opt_out {
+        0
+    } else {
+        let mut outdent = usize::MAX;
+        for l in &lines {
+            let lead = l.chars().take_while(|&c| is_jws(c)).count();
+            if lead != l.chars().count() {
+                outdent = outdent.min(lead);
+            }
+        }
+        let last_line = lines.last().unwrap();
+        if last_line.chars().all(is_jws) {
+            outdent = outdent.min(last_line.chars().count());
+        }
+        outdent
+    };
+    let mut out = Vec::new();
+    for l in &lines {
+        let chars: Vec<char> = l.chars().collect();
+        let first = chars.iter().take_while(|&&c| is_jws(c)).count();
+        let mut last = chars.len();
+        while last > 0 && is_jws(chars[last - 1]) {
+            last -= 1;
+        }
+        if first > last || first == chars.len() {
+            out.push(String::new());
+            continue;
+        }
+        let inc = outdent.min(first);
+        out.push(chars[inc..last].iter().collect());
+    }
+    let mut r = out.join("\n");
+    if opt_out {
+        r.push('\n');
+    }
+    r
+}

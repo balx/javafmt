@@ -1,0 +1,3 @@
+These *.input / *.output pairs (and ../testjavadoc) are copied unmodified from
+google-java-format v2.0.0, core/src/test/resources/com/google/googlejavaformat/java/,
+Copyright Google Inc. and the google-java-format authors, Apache License 2.0.

@@ -5,10 +5,14 @@
 //! see NOTICE.
 
 pub mod ast;
+pub mod builder;
+pub mod doc;
 pub mod input;
 pub mod lexer;
+pub mod output;
 pub mod parser;
 pub mod text;
+pub mod visitor;
 
 use std::fmt;
 
@@ -102,14 +106,8 @@ impl Default for Options {
 }
 
 /// Formats a whole Java compilation unit, like the gjf CLI.
-///
-/// So far this only lexes and parses: it returns the input unchanged, or the first syntax error.
-pub fn format(source: &str, _options: &Options) -> Result<String, FormatError> {
-    catch(|| {
-        let input = input::Input::new(source)?;
-        parser::parse(source, &input.toks)?;
-        Ok(source.to_string())
-    })
+pub fn format(source: &str, options: &Options) -> Result<String, FormatError> {
+    catch(|| format_source(source, options))
 }
 
 fn catch<T>(f: impl FnOnce() -> Result<T, FormatError>) -> Result<T, FormatError> {
@@ -123,5 +121,47 @@ fn catch<T>(f: impl FnOnce() -> Result<T, FormatError>) -> Result<T, FormatError
                 .unwrap_or_else(|| "internal error".into());
             Err(FormatError::new(format!("internal formatter error: {msg}")))
         }
+    }
+}
+
+/// The core whitespace formatting: lex, parse, visit, lay out, and print.
+fn format_source(source: &str, options: &Options) -> Result<String, FormatError> {
+    let input = input::Input::new(source)?;
+    let ast = parser::parse(source, &input.toks)?;
+    let builder = builder::LayoutBuilder::new(&input);
+    let mut v = visitor::Visitor::new(&ast, builder, source, 1);
+    v.scan(ast.root);
+    v.b.sync(source.len());
+    v.b.drain();
+    if let Some(e) = v.b.error.take() {
+        return Err(e);
+    }
+    let doc = v.b.build();
+    if let Some(e) = v.b.error.take() {
+        return Err(e);
+    }
+    let line_separator = text::guess_line_separator(source);
+    let mut tags = std::mem::take(&mut v.b.tags);
+    let actions = doc::solve(
+        &doc,
+        options.max_line_length as i32,
+        &Verbatim(&input),
+        &mut tags,
+    );
+    let blank_lines = std::mem::take(&mut v.b.blank_lines);
+    let mut out = output::Output::new(line_separator, &input, blank_lines);
+    out.replay(actions, &tags);
+    out.flush();
+    let mut formatted = out.text();
+    formatted.push_str(line_separator);
+    Ok(formatted)
+}
+
+/// Prints comments exactly as they appear in the input.
+struct Verbatim<'a>(&'a input::Input);
+
+impl doc::CommentRewriter for Verbatim<'_> {
+    fn rewrite(&self, tok: usize, _max_width: i32, _column0: i32) -> String {
+        self.0.toks[tok].text.clone()
     }
 }
