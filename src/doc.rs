@@ -136,14 +136,27 @@ impl Group {
     }
 }
 
+#[derive(Debug)]
+pub struct Choice {
+    pub preferred: Rc<Group>,
+    pub prefix_width: i32,
+    pub fallback: Rc<Group>,
+    pub fallback_if_flat_on_next_line: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Doc {
     Text(Rc<str>, Range),
     Lines(Rc<Vec<String>>, Range),
     Tok(Rc<TokDoc>),
     Space,
+    HeaderStart,
+    HeaderEnd,
+    /// A zero-width hug point marker, compared by id.
+    HugMarker(u32),
     Break(Rc<Break>),
     Group(Rc<Group>),
+    Choice(Rc<Choice>),
 }
 
 pub fn total_width(docs: &[Doc]) -> i32 {
@@ -170,8 +183,10 @@ impl Doc {
             Doc::Lines(..) => MAX_LINE_WIDTH,
             Doc::Tok(t) => t.width,
             Doc::Space => 1,
+            Doc::HeaderStart | Doc::HeaderEnd | Doc::HugMarker(_) => 0,
             Doc::Break(b) => b.width(),
             Doc::Group(g) => g.width,
+            Doc::Choice(c) => c.fallback.width,
         }
     }
 
@@ -180,6 +195,7 @@ impl Doc {
             Doc::Text(_, r) | Doc::Lines(_, r) => *r,
             Doc::Tok(t) => t.range,
             Doc::Group(g) => g.range,
+            Doc::Choice(c) => c.fallback.range,
             _ => Range::EMPTY,
         }
     }
@@ -190,9 +206,15 @@ impl Doc {
             Doc::Lines(..) => panic!("Lines has no flat form"),
             Doc::Tok(t) => sb.push_str(&t.flat),
             Doc::Space => sb.push(' '),
+            Doc::HeaderStart | Doc::HeaderEnd | Doc::HugMarker(_) => {}
             Doc::Break(b) => sb.push_str(&b.flat),
             Doc::Group(g) => {
                 for d in &g.docs {
+                    d.append_flat(sb);
+                }
+            }
+            Doc::Choice(c) => {
+                for d in &c.fallback.docs {
                     d.append_flat(sb);
                 }
             }
@@ -228,12 +250,21 @@ struct State {
     column: i32,
 }
 
+struct Trial {
+    column: i32,
+    line_ended: bool,
+}
+
 struct Solver<'a> {
     max_width: i32,
     comments: &'a dyn CommentRewriter,
     tags: &'a mut Tags,
     actions: Vec<Action>,
+    first_line_ended: bool,
+    first_line_end_column: i32,
     line_indent: i32,
+    header_indents: Vec<i32>,
+    trial_tags_stack: Vec<Vec<(TagId, bool)>>,
 }
 
 /// Lays out `doc`, returning the output actions (LayoutSolver.solve).
@@ -248,7 +279,11 @@ pub fn solve(
         comments,
         tags,
         actions: Vec::new(),
+        first_line_ended: false,
+        first_line_end_column: 0,
         line_indent: 0,
+        header_indents: Vec::new(),
+        trial_tags_stack: Vec::new(),
     };
     s.group(
         doc,
@@ -293,6 +328,9 @@ impl Solver<'_> {
                 let (st, fits) =
                     self.segment(before, &group.docs[seg_start..i], previous_fits, state);
                 state = st;
+                if self.first_line_ended {
+                    return state;
+                }
                 previous_fits = fits;
                 before = Some(b);
                 seg_start = i + 1;
@@ -318,19 +356,29 @@ impl Solver<'_> {
                 }
             };
             state = self.break_op(b, taken, state);
+            if self.first_line_ended {
+                return (state, true);
+            }
         }
         let fits = state.column + segment_width <= self.max_width;
         for doc in segment {
             state = self.leaf(doc, state);
+            if self.first_line_ended {
+                return (state, fits);
+            }
         }
         (state, fits)
     }
 
     fn break_op(&mut self, b: &Break, taken: bool, state: State) -> State {
         if let Some(t) = b.tag {
-            self.tags.taken[t] = taken;
+            self.record_tag(t, taken);
         }
         if taken {
+            self.end_line(state.column);
+            if self.first_line_ended {
+                return state;
+            }
             let indent = (state.indent + b.indent.eval(self.tags)).max(0);
             self.line_indent = indent;
             self.actions.push(Action::Newline(1));
@@ -351,7 +399,11 @@ impl Solver<'_> {
     fn leaf(&mut self, doc: &Doc, state: State) -> State {
         match doc {
             Doc::Group(g) => self.group(g, state),
+            Doc::Choice(c) => self.choice(c, state),
             Doc::Text(t, r) => {
+                if let Some(nl) = text::first_break_after(t) {
+                    self.end_line(state.column + jlen(&t[..nl]) as i32);
+                }
                 self.actions.push(Action::Append(t.to_string(), *r));
                 State {
                     column: state.column + doc.width(),
@@ -359,6 +411,10 @@ impl Solver<'_> {
                 }
             }
             Doc::Lines(lines, r) => {
+                self.end_line(state.column + jlen(&lines[0]) as i32);
+                if self.first_line_ended {
+                    return state;
+                }
                 let indent = self.line_indent;
                 self.actions.push(Action::Append(lines[0].clone(), *r));
                 let mut newlines = 0;
@@ -389,8 +445,24 @@ impl Solver<'_> {
                     ..state
                 }
             }
+            Doc::HeaderStart => {
+                self.header_indents.push(self.line_indent);
+                state
+            }
+            Doc::HeaderEnd => {
+                self.header_indents.pop();
+                state
+            }
+            Doc::HugMarker(_) => {
+                self.actions
+                    .push(Action::Append(String::new(), Range::EMPTY));
+                state
+            }
             Doc::Tok(t) => {
                 let text = self.comments.rewrite(t.tok, self.max_width, state.column);
+                if let Some(nl) = text::first_break_after(&text) {
+                    self.end_line(state.column + jlen(&text[..nl]) as i32);
+                }
                 let last_line_length = jlen(&text[text::last_line_start(&text)..]) as i32;
                 self.actions.push(Action::Append(text, t.range));
                 State {
@@ -400,5 +472,113 @@ impl Solver<'_> {
             }
             Doc::Break(_) => unreachable!(),
         }
+    }
+
+    fn choice(&mut self, choice: &Choice, state: State) -> State {
+        let width = choice.fallback.width;
+        if state.column + width <= self.max_width {
+            self.actions.push(Action::Append(
+                group_flat(&choice.fallback),
+                choice.fallback.range,
+            ));
+            return State {
+                column: state.column + width,
+                ..state
+            };
+        }
+        if choice.fallback_if_flat_on_next_line
+            && self.fallback_fits_on_next_line(&choice.fallback, state)
+        {
+            return self.group(&choice.fallback, state);
+        }
+        let preferred_state = State {
+            indent: self.line_indent,
+            column: state.column,
+        };
+        let prefix_end = state.column + choice.prefix_width;
+        let on_header_line = self.header_indents.last() == Some(&self.line_indent);
+        if prefix_end <= self.max_width && !on_header_line {
+            let trial = self.first_line_end(&choice.preferred, preferred_state);
+            let first_line_end = trial.column;
+            if prefix_end <= first_line_end && first_line_end <= self.max_width {
+                if !self.trial_tags_stack.is_empty() && trial.line_ended {
+                    self.end_line(first_line_end);
+                    return state;
+                }
+                let col = self.group(&choice.preferred, preferred_state).column;
+                return State {
+                    column: col,
+                    ..state
+                };
+            }
+        }
+        self.group(&choice.fallback, state)
+    }
+
+    fn fallback_fits_on_next_line(&self, fallback: &Group, state: State) -> bool {
+        let docs = &fallback.docs;
+        let mut break_index = None;
+        for (i, d) in docs.iter().enumerate() {
+            if matches!(d, Doc::Break(_)) {
+                if break_index.is_some() {
+                    return false;
+                }
+                break_index = Some(i);
+            }
+        }
+        let Some(bi) = break_index else {
+            return false;
+        };
+        if state.column + total_width(&docs[..bi]) > self.max_width {
+            return false;
+        }
+        let Doc::Break(b) = &docs[bi] else {
+            unreachable!()
+        };
+        let indent =
+            (state.indent + fallback.indent.eval(self.tags) + b.indent.eval(self.tags)).max(0);
+        indent + total_width(&docs[bi + 1..]) <= self.max_width
+    }
+
+    fn first_line_end(&mut self, group: &Group, state: State) -> Trial {
+        let mark = self.actions.len();
+        let saved_line_indent = self.line_indent;
+        let saved_header_indents = self.header_indents.clone();
+        self.trial_tags_stack.push(Vec::new());
+        let end = self.group(group, state);
+        let trial = if self.first_line_ended {
+            Trial {
+                column: self.first_line_end_column,
+                line_ended: true,
+            }
+        } else {
+            Trial {
+                column: end.column,
+                line_ended: false,
+            }
+        };
+        self.first_line_ended = false;
+        self.line_indent = saved_line_indent;
+        self.header_indents = saved_header_indents;
+        self.actions.truncate(mark);
+        let saved = self.trial_tags_stack.pop().unwrap();
+        for (tag, was) in saved.into_iter().rev() {
+            self.tags.taken[tag] = was;
+        }
+        trial
+    }
+
+    fn end_line(&mut self, column: i32) {
+        if !self.trial_tags_stack.is_empty() {
+            self.first_line_ended = true;
+            self.first_line_end_column = column;
+        }
+    }
+
+    fn record_tag(&mut self, tag: TagId, taken: bool) {
+        if let Some(top) = self.trial_tags_stack.last_mut() {
+            top.push((tag, self.tags.taken[tag]));
+        }
+        self.tags.taken[tag] = taken;
     }
 }

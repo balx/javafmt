@@ -3,7 +3,8 @@
 
 use crate::FormatError;
 use crate::doc::{
-    Break, BreakMode, Doc, Group, Indent, MAX_LINE_WIDTH, Range, TagId, Tags, TokDoc, total_width,
+    Break, BreakMode, Choice, Doc, Group, Indent, MAX_LINE_WIDTH, Range, TagId, Tags, TokDoc,
+    total_width,
 };
 use crate::input::{Input, Tok};
 use crate::text;
@@ -46,9 +47,25 @@ impl BlankLine {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HugRole {
+    None,
+    Huggable,
+    Arguments,
+}
+
+#[derive(Clone, Debug)]
+struct Open {
+    indent: Indent,
+    hugged_indent: Indent,
+    hug_role: HugRole,
+    hug_point: Option<u32>,
+    fallback_if_flat_on_next_line: bool,
+}
+
 #[derive(Debug)]
 enum Event {
-    Open(Indent),
+    Open(Open),
     Close,
     LineBreak(BreakMode, &'static str, Indent, Option<TagId>),
     TokenOp {
@@ -60,7 +77,10 @@ enum Event {
     },
     TokOp(usize),
     Space,
+    HugPointOp(u32),
     FenceComments,
+    HeaderStart,
+    HeaderEnd,
 }
 
 pub struct LayoutBuilder<'a> {
@@ -71,6 +91,7 @@ pub struct LayoutBuilder<'a> {
     depth: i32,
     pub blank_lines: HashMap<i32, BlankLine>,
     pub tags: Tags,
+    next_hug: u32,
     pub error: Option<FormatError>,
 }
 
@@ -84,6 +105,7 @@ impl<'a> LayoutBuilder<'a> {
             depth: 0,
             blank_lines: HashMap::new(),
             tags: Tags::default(),
+            next_hug: 0,
             error: None,
         }
     }
@@ -150,8 +172,56 @@ impl<'a> LayoutBuilder<'a> {
     }
 
     pub fn open(&mut self, indent: Indent) {
+        self.open_full(indent, Indent::ZERO, HugRole::None, None, true);
+    }
+
+    fn open_full(
+        &mut self,
+        indent: Indent,
+        hugged: Indent,
+        role: HugRole,
+        hug_point: Option<u32>,
+        fallback: bool,
+    ) {
         self.depth += 1;
-        self.events.push(Event::Open(indent));
+        self.events.push(Event::Open(Open {
+            indent,
+            hugged_indent: hugged,
+            hug_role: role,
+            hug_point,
+            fallback_if_flat_on_next_line: fallback,
+        }));
+    }
+
+    pub fn new_hug_point(&mut self) -> u32 {
+        self.next_hug += 1;
+        self.next_hug
+    }
+
+    pub fn hug_point(&mut self, p: u32) {
+        self.events.push(Event::HugPointOp(p));
+    }
+
+    pub fn header_start(&mut self) {
+        self.events.push(Event::HeaderStart);
+    }
+
+    pub fn header_end(&mut self) {
+        self.events.push(Event::HeaderEnd);
+    }
+
+    pub fn open_huggable(
+        &mut self,
+        indent: Indent,
+        hugged: Indent,
+        hug_point: u32,
+        fallback: bool,
+    ) {
+        self.open_full(indent, hugged, HugRole::Huggable, Some(hug_point), fallback);
+    }
+
+    pub fn open_hugged_arguments(&mut self) {
+        self.open_full(Indent::ZERO, Indent::ZERO, HugRole::Arguments, None, true);
     }
 
     pub fn close(&mut self) {
@@ -547,7 +617,14 @@ fn splice_events(events: Vec<Event>, mut tok_events: HashMap<usize, Vec<Event>>)
         if after_forced && is_space_like(&ev) {
             continue;
         }
-        let neutral = matches!(ev, Event::Open(_) | Event::FenceComments);
+        let neutral = matches!(
+            ev,
+            Event::Open(_)
+                | Event::HugPointOp(_)
+                | Event::FenceComments
+                | Event::HeaderStart
+                | Event::HeaderEnd
+        );
         let forced = is_forced_break(&ev);
         result.push(ev);
         if !neutral {
@@ -566,14 +643,20 @@ enum Item {
 }
 
 struct LevelBuilder {
-    indent: Indent,
+    open: Open,
     items: Vec<Item>,
 }
 
 impl LevelBuilder {
     fn build(self) -> Doc {
-        let indent = self.indent.clone();
-        Doc::Group(Rc::new(Group::new(indent, self.build_items())))
+        if self.open.hug_role == HugRole::Huggable {
+            self.build_huggable()
+        } else {
+            Doc::Group(Rc::new(Group::new(
+                self.open.indent.clone(),
+                self.build_items(),
+            )))
+        }
     }
 
     fn build_items(self) -> Vec<Doc> {
@@ -584,6 +667,77 @@ impl LevelBuilder {
                 Item::Level(l) => l.build(),
             })
             .collect()
+    }
+
+    fn build_huggable(self) -> Doc {
+        let mut fallback = Vec::new();
+        let mut preferred = Vec::new();
+        let mut can_hug = true;
+        let open = self.open.clone();
+        for item in self.items {
+            let (flattened, fallback_doc): (Vec<Doc>, Doc) = match item {
+                Item::Level(lb) if lb.open.hug_role == HugRole::Arguments => {
+                    let indent = lb.open.indent.clone();
+                    let flattened = lb.build_items();
+                    let fb = Doc::Group(Rc::new(Group::new(indent, flattened.clone())));
+                    (flattened, fb)
+                }
+                Item::Level(lb) => {
+                    let d = lb.build();
+                    (vec![d.clone()], d)
+                }
+                Item::Doc(d) => (vec![d.clone()], d),
+            };
+            fallback.push(fallback_doc);
+            for doc in flattened {
+                if let Doc::Break(b) = &doc {
+                    can_hug &= b.mode != BreakMode::Forced;
+                    preferred.push(Doc::Text(b.flat.clone(), Range::EMPTY));
+                } else {
+                    preferred.push(doc);
+                }
+            }
+        }
+        let fallback_group = Rc::new(Group::new(open.indent.clone(), fallback));
+        let preferred_group = Rc::new(Group::new(open.hugged_indent.clone(), preferred));
+        let prefix_width = if can_hug {
+            width_before_group(&preferred_group, open.hug_point.unwrap())
+        } else {
+            -1
+        };
+        if prefix_width < 0 {
+            return Doc::Group(fallback_group);
+        }
+        Doc::Choice(Rc::new(Choice {
+            preferred: preferred_group,
+            prefix_width,
+            fallback: fallback_group,
+            fallback_if_flat_on_next_line: open.fallback_if_flat_on_next_line,
+        }))
+    }
+}
+
+fn width_before_group(g: &Group, marker: u32) -> i32 {
+    let mut width = 0;
+    for child in &g.docs {
+        let before = width_before(child, marker);
+        if before >= 0 {
+            return (width + before).min(MAX_LINE_WIDTH);
+        }
+        width += child.width();
+        if width >= MAX_LINE_WIDTH {
+            return -1;
+        }
+    }
+    -1
+}
+
+fn width_before(doc: &Doc, marker: u32) -> i32 {
+    match doc {
+        Doc::HugMarker(m) if *m == marker => 0,
+        Doc::Group(g) => width_before_group(g, marker),
+        Doc::Choice(c) => width_before_group(&c.fallback, marker),
+        _ => -1,
     }
 }
 
@@ -658,8 +812,15 @@ fn is_regex_ws(c: char) -> bool {
 }
 
 fn build_tree(events: Vec<Event>, input: &Input) -> Rc<Group> {
-    let mut stack: Vec<LevelBuilder> = vec![LevelBuilder {
+    let base_open = Open {
         indent: Indent::ZERO,
+        hugged_indent: Indent::ZERO,
+        hug_role: HugRole::None,
+        hug_point: None,
+        fallback_if_flat_on_next_line: true,
+    };
+    let mut stack: Vec<LevelBuilder> = vec![LevelBuilder {
+        open: base_open,
         items: Vec::new(),
     }];
     // The level that non-break docs are appended to: the level of the most recent break. We track
@@ -669,8 +830,8 @@ fn build_tree(events: Vec<Event>, input: &Input) -> Rc<Group> {
     let mut append: AppendTarget = AppendTarget::Open(0);
     for ev in events {
         match ev {
-            Event::Open(indent) => stack.push(LevelBuilder {
-                indent,
+            Event::Open(o) => stack.push(LevelBuilder {
+                open: o,
                 items: Vec::new(),
             }),
             Event::Close => {
@@ -715,7 +876,18 @@ fn build_tree(events: Vec<Event>, input: &Input) -> Rc<Group> {
                 append_to(&mut stack, &append, d);
             }
             Event::TokOp(t) => append_to(&mut stack, &append, tok_doc(input, t)),
+            Event::HugPointOp(p) => append_to(&mut stack, &append, Doc::HugMarker(p)),
             Event::FenceComments => {}
+            Event::HeaderStart => stack
+                .last_mut()
+                .unwrap()
+                .items
+                .push(Item::Doc(Doc::HeaderStart)),
+            Event::HeaderEnd => stack
+                .last_mut()
+                .unwrap()
+                .items
+                .push(Item::Doc(Doc::HeaderEnd)),
             Event::Space => append_to(&mut stack, &append, Doc::Space),
         }
     }

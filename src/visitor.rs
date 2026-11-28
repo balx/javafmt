@@ -6,7 +6,7 @@ use crate::builder::{BlankLine, LayoutBuilder};
 use crate::doc::{BreakMode, Indent, TagId};
 use crate::input::Tok;
 use crate::text::{self, jlen};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_ITEM_LENGTH_FOR_FILLING: i32 = 10;
 
@@ -40,7 +40,28 @@ pub struct Visitor<'a> {
     plus_four: Indent,
     path: Vec<Id>,
     type_annotation_simple_names: HashSet<String>,
+    hug_points: HashMap<Id, u32>,
+    not_huggable: HashSet<Id>,
 }
+
+const LOG_METHODS: &[&str] = &[
+    "at",
+    "atConfig",
+    "atDebug",
+    "atFine",
+    "atFiner",
+    "atFinest",
+    "atInfo",
+    "atMostEvery",
+    "atSevere",
+    "atWarning",
+    "every",
+    "log",
+    "logVarargs",
+    "perUnique",
+    "withCause",
+    "withStackTrace",
+];
 
 const TYPE_ANNOTATIONS: &[&str] = &[
     "org.jspecify.annotations.NonNull",
@@ -62,6 +83,8 @@ impl<'a> Visitor<'a> {
             plus_four: Indent::Const(4 * im),
             path: Vec::new(),
             type_annotation_simple_names: HashSet::new(),
+            hug_points: HashMap::new(),
+            not_huggable: HashSet::new(),
         }
     }
 
@@ -192,7 +215,9 @@ impl<'a> Visitor<'a> {
                 self.token("while");
                 self.b.space();
                 self.token("(");
+                self.b.header_start();
                 self.scan(self.skip_paren(*cond));
+                self.b.header_end();
                 self.token(")");
                 self.visit_statement(*body, true, true, false);
             }
@@ -219,6 +244,7 @@ impl<'a> Visitor<'a> {
                 self.token("for");
                 self.b.space();
                 self.token("(");
+                self.b.header_start();
                 self.b.open(Self::zero());
                 self.visit_to_declare(
                     DeclKind::None,
@@ -229,6 +255,7 @@ impl<'a> Visitor<'a> {
                     None,
                 );
                 self.b.close();
+                self.b.header_end();
                 self.token(")");
                 self.b.close();
                 self.visit_statement(*body, true, true, false);
@@ -273,10 +300,12 @@ impl<'a> Visitor<'a> {
                 self.token("synchronized");
                 self.b.space();
                 self.token("(");
+                self.b.header_start();
                 self.b.open(self.plus_four.clone());
                 self.b.break_unified("");
                 self.scan(self.skip_paren(*lock));
                 self.b.close();
+                self.b.header_end();
                 self.token(")");
                 self.b.space();
                 self.scan(*block);
@@ -298,6 +327,9 @@ impl<'a> Visitor<'a> {
             }
             Kind::MethodCall { .. } => {
                 self.sync(id);
+                if self.handle_log_statement(id) {
+                    return;
+                }
                 self.visit_dot(id);
             }
             Kind::Literal { .. } => self.visit_literal(id),
@@ -919,7 +951,10 @@ impl<'a> Visitor<'a> {
             self.b.guess_token("(");
             self.b.guess_token(")");
         } else {
-            self.add_arguments(args, self.plus_four.clone());
+            if body.is_some() {
+                self.do_not_hug(init);
+            }
+            self.add_arguments(args, self.plus_four.clone(), Self::zero());
         }
         if let Some(body) = body {
             let members = &self.ast.class(*body).members;
@@ -1517,6 +1552,42 @@ impl<'a> Visitor<'a> {
             self.token_i("}", self.plus_two.clone());
             return;
         }
+        let cols = self.arguments_are_tabular(exprs);
+        if cols != -1 {
+            let cols = cols as usize;
+            self.b.open(self.plus_two.clone());
+            self.token("{");
+            self.b.forced_break();
+            let mut first_row = true;
+            for row in exprs.chunks(cols) {
+                if !first_row {
+                    self.b.forced_break();
+                }
+                self.b.open(
+                    if matches!(self.k(row[0]), Kind::NewArray { .. }) || cols == 1 {
+                        Self::zero()
+                    } else {
+                        self.plus_four.clone()
+                    },
+                );
+                let mut first = true;
+                for &item in row {
+                    if !first {
+                        self.token(",");
+                        self.break_fill(" ");
+                    }
+                    self.scan(item);
+                    first = false;
+                }
+                self.b.guess_token(",");
+                self.b.close();
+                first_row = false;
+            }
+            self.b.break_indent(self.minus_two.clone());
+            self.b.close();
+            self.token_i("}", self.plus_two.clone());
+            return;
+        }
         let mut in_member_value_pair = false;
         let n = self.path.len();
         for i in 0..2 {
@@ -1818,7 +1889,9 @@ impl<'a> Visitor<'a> {
             self.token("if");
             self.b.space();
             self.token("(");
+            self.b.header_start();
             self.scan(self.skip_paren(exprs[i]));
+            self.b.header_end();
             self.token(")");
             let only_clause = n == 1 && last_else.is_none();
             let trailing_clauses = i < n - 1 || last_else.is_some();
@@ -1852,6 +1925,7 @@ impl<'a> Visitor<'a> {
         self.token("for");
         self.b.space();
         self.token("(");
+        self.b.header_start();
         self.b.open(self.plus_four.clone());
         self.b.fence_comments();
         self.b.open(
@@ -1915,6 +1989,7 @@ impl<'a> Visitor<'a> {
             self.b.space();
         }
         self.b.close();
+        self.b.header_end();
         self.token(")");
         self.visit_statement(*body, true, true, false);
     }
@@ -1923,7 +1998,9 @@ impl<'a> Visitor<'a> {
         self.token("switch");
         self.b.space();
         self.token("(");
+        self.b.header_start();
         self.scan(self.skip_paren(selector));
+        self.b.header_end();
         self.token(")");
         self.b.space();
         self.token_break_trailing_comment("{", self.plus_two.clone());
@@ -2025,6 +2102,7 @@ impl<'a> Visitor<'a> {
         self.b.space();
         if !resources.is_empty() {
             self.token("(");
+            self.b.header_start();
             self.b.open(if resources.len() > 1 {
                 self.plus_four.clone()
             } else {
@@ -2066,6 +2144,7 @@ impl<'a> Visitor<'a> {
             }
             self.token(")");
             self.b.close();
+            self.b.header_end();
             self.b.space();
         }
         let trailing = !catches.is_empty() || finally.is_some();
@@ -2182,6 +2261,9 @@ impl<'a> Visitor<'a> {
         self.b.close();
         self.b.space();
         self.b.op("->");
+        if let Some(hp) = self.hug_points.remove(&id) {
+            self.b.hug_point(hp);
+        }
         self.b.open(if statement_body {
             Self::zero()
         } else {
@@ -2828,9 +2910,10 @@ impl<'a> Visitor<'a> {
             let annos = self.ast.mods(bmods).1.to_vec();
             let annotations = self.visit_modifiers(bmods, &annos, Dir::Horizontal, None);
             self.visit_annotations(&annotations, false, true);
+            self.do_not_hug(id);
         }
         self.scan(*clazz);
-        self.add_arguments(args, self.plus_four.clone());
+        self.add_arguments(args, self.plus_four.clone(), Self::zero());
         self.b.close();
         if let Some(body) = body {
             let members = &self.ast.class(*body).members;
@@ -2857,6 +2940,34 @@ impl<'a> Visitor<'a> {
             Kind::Select { expr, .. } => Some(*expr),
             _ => None,
         }
+    }
+
+    fn handle_log_statement(&mut self, id: Id) -> bool {
+        let name = self.method_name(id);
+        if name != "log" && name != "logVarargs" {
+            return false;
+        }
+        let mut parts = std::collections::VecDeque::new();
+        let mut curr = Some(id);
+        while let Some(c) = curr {
+            if !matches!(self.k(c), Kind::MethodCall { .. }) {
+                break;
+            }
+            parts.push_front(c);
+            if !LOG_METHODS.contains(&self.method_name(c)) {
+                return false;
+            }
+            curr = self.method_receiver(c);
+        }
+        let Some(c) = curr else { return false };
+        if !matches!(self.k(c), Kind::Ident { .. }) {
+            return false;
+        }
+        parts.push_front(c);
+        let items: Vec<Id> = parts.into();
+        let n = items.len();
+        self.visit_dot_with_prefix(&items, false, &[n - 1], BreakMode::Fill);
+        true
     }
 
     fn array_base(&self, mut e: Id) -> Id {
@@ -2908,6 +3019,9 @@ impl<'a> Visitor<'a> {
                 self.token(".");
             } else {
                 self.b.open(self.plus_four.clone());
+                if !stack.is_empty() {
+                    self.do_not_hug(n);
+                }
                 self.scan(nb);
                 self.b.break_unified("");
                 need_dot = true;
@@ -2919,7 +3033,63 @@ impl<'a> Visitor<'a> {
                 return;
             }
         }
-        self.visit_regular_dot(&items, need_dot);
+        let mut prefixes: Vec<usize> = Vec::new();
+        let names = self.simple_names(&items);
+        if let Some(p) = type_prefix_length(&names) {
+            prefixes.push(p);
+        }
+        let mut invocation_count = 0;
+        let mut first_invocation_index: i64 = -1;
+        for (i, &e) in items.iter().enumerate() {
+            if matches!(self.k(e), Kind::MethodCall { .. }) {
+                if i > 0 || node.is_some() {
+                    invocation_count += 1;
+                }
+                if first_invocation_index < 0 {
+                    first_invocation_index = i as i64;
+                }
+            }
+        }
+        if invocation_count == 1 && first_invocation_index > 0 {
+            let f = first_invocation_index as usize;
+            if !prefixes.contains(&f) {
+                prefixes.push(f);
+            }
+        }
+        if prefixes.is_empty() {
+            if let Kind::Ident { name } = self.k(items[0]) {
+                if name == "this" || name == "super" {
+                    prefixes.push(1);
+                }
+            }
+        }
+        let stream_prefixes: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                matches!(self.k(e), Kind::MethodCall { .. })
+                    && matches!(
+                        self.method_name(e),
+                        "stream" | "parallelStream" | "toBuilder"
+                    )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for &p in &stream_prefixes {
+            if !prefixes.contains(&p) {
+                prefixes.push(p);
+            }
+        }
+        if !prefixes.is_empty() {
+            let mode = if stream_prefixes.is_empty() {
+                BreakMode::Fill
+            } else {
+                BreakMode::Unified
+            };
+            self.visit_dot_with_prefix(&items, need_dot, &prefixes, mode);
+        } else {
+            self.visit_regular_dot(&items, need_dot);
+        }
         if node.is_some() {
             self.b.close();
         }
@@ -2933,29 +3103,151 @@ impl<'a> Visitor<'a> {
         }
         let min_length = self.im * 4;
         let mut length = if need_dot0 { min_length } else { 0 };
-        for &e in items {
+        let mut has_broken = need_dot0;
+        for (i, &e) in items.iter().enumerate() {
             if need_dot {
                 if length > min_length {
                     self.b.break_unified("");
+                    has_broken = true;
                 }
                 self.token(".");
                 length += 1;
             }
-            let tyarg_tag = self.gen_sym();
-            self.dot_expression_up_to_args(e, Some(tyarg_tag));
-            let tyarg_indent = Indent::make_if(tyarg_tag, &self.plus_four, &Indent::ZERO);
-            let indent = if trailing_dereferences || need_dot {
-                self.plus_four.clone()
-            } else {
+            if !has_broken && i < items.len() - 1 {
+                self.do_not_hug(e);
+            }
+            let ind = if trailing_dereferences {
                 Self::zero()
+            } else {
+                self.minus_four.clone()
             };
-            self.dot_expression_args_and_paren(e, tyarg_indent, indent);
+            if !self.fill_first_argument(e, items, ind) {
+                let tyarg_tag = self.gen_sym();
+                self.dot_expression_up_to_args(e, Some(tyarg_tag));
+                let tyarg_indent = Indent::make_if(tyarg_tag, &self.plus_four, &Indent::ZERO);
+                let indent = if trailing_dereferences || need_dot {
+                    self.plus_four.clone()
+                } else {
+                    Self::zero()
+                };
+                let hugged = if !has_broken && i < items.len() - 1 {
+                    self.plus_four.clone()
+                } else {
+                    Self::zero()
+                };
+                self.dot_expression_args_and_paren(e, tyarg_indent, indent, hugged);
+            }
             length += self.length(e);
             need_dot = true;
         }
         if !need_dot0 {
             self.b.close();
         }
+    }
+
+    fn fill_first_argument(&mut self, e: Id, items: &[Id], indent: Indent) -> bool {
+        if items.len() < 2 {
+            return false;
+        }
+        let Kind::MethodCall {
+            targs,
+            select,
+            args,
+        } = self.k(e)
+        else {
+            return false;
+        };
+        let name = self.method_name(e);
+        if !matches!(self.k(*select), Kind::Ident { .. })
+            || jlen(name) > 4
+            || !targs.is_empty()
+            || args.len() != 1
+            || self.is_huggable(args[0])
+        {
+            return false;
+        }
+        self.b.open(Self::zero());
+        self.b.open(indent);
+        self.token(name);
+        self.token("(");
+        self.scan(args[0]);
+        self.b.close();
+        self.token(")");
+        self.b.close();
+        true
+    }
+
+    fn visit_dot_with_prefix(
+        &mut self,
+        items: &[Id],
+        mut need_dot: bool,
+        prefixes: &[usize],
+        prefix_fill_mode: BreakMode,
+    ) {
+        let last_prefix = *prefixes.last().unwrap();
+        let trailing_dereferences = !prefixes.is_empty() && last_prefix < items.len() - 1;
+        self.b.open(self.plus_four.clone());
+        for _ in 0..prefixes.len() {
+            self.b.open(Self::zero());
+        }
+        let mut sorted: Vec<usize> = prefixes.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let mut unconsumed: std::collections::VecDeque<usize> = sorted.into();
+        let need_dot0 = need_dot;
+        let name_tag = self.gen_sym();
+        for (i, &e) in items.iter().enumerate() {
+            if !need_dot0 && (i == 0 || prefixes.contains(&i)) && i < items.len() - 1 {
+                self.do_not_hug(e);
+            }
+            if need_dot {
+                let mode = if !unconsumed.is_empty() && i <= *unconsumed.front().unwrap() {
+                    prefix_fill_mode
+                } else {
+                    BreakMode::Unified
+                };
+                self.b.break_op(mode, "", Indent::ZERO, Some(name_tag));
+                self.token(".");
+            }
+            let tyarg_tag = self.gen_sym();
+            self.dot_expression_up_to_args(e, Some(tyarg_tag));
+            if unconsumed.front() == Some(&i) {
+                self.b.close();
+                unconsumed.pop_front();
+            }
+            let tyarg_indent = Indent::make_if(tyarg_tag, &self.plus_four, &Indent::ZERO);
+            let td = if trailing_dereferences {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            };
+            let args_indent = Indent::make_if(name_tag, &self.plus_four, &td);
+            let hugged = Indent::make_if(name_tag, &Indent::ZERO, &td);
+            self.dot_expression_args_and_paren(e, tyarg_indent, args_indent, hugged);
+            need_dot = true;
+        }
+        self.b.close();
+    }
+
+    fn simple_names(&self, items: &[Id]) -> Vec<&'a str> {
+        let mut v = Vec::new();
+        for &e in items {
+            let is_array = matches!(self.k(e), Kind::ArrayAccess { .. });
+            let e = self.array_base(e);
+            match self.k(e) {
+                Kind::Select { name, .. } => v.push(name.as_str()),
+                Kind::Ident { name } => v.push(name.as_str()),
+                Kind::MethodCall { .. } => {
+                    v.push(self.method_name(e));
+                    break;
+                }
+                _ => break,
+            }
+            if is_array {
+                break;
+            }
+        }
+        v
     }
 
     fn dot_expression_up_to_args(&mut self, e: Id, tyarg_tag: Option<TagId>) {
@@ -2978,12 +3270,18 @@ impl<'a> Visitor<'a> {
         }
     }
 
-    fn dot_expression_args_and_paren(&mut self, e: Id, tyarg_indent: Indent, indent: Indent) {
+    fn dot_expression_args_and_paren(
+        &mut self,
+        e: Id,
+        tyarg_indent: Indent,
+        indent: Indent,
+        hugged: Indent,
+    ) {
         let indices = self.array_indices(e);
         let e = self.array_base(e);
         if let Kind::MethodCall { args, .. } = self.k(e) {
             self.b.open(tyarg_indent);
-            self.add_arguments(args, indent);
+            self.add_arguments(args, indent, hugged);
             self.b.close();
         }
         self.format_array_indices(indices);
@@ -3023,19 +3321,99 @@ impl<'a> Visitor<'a> {
         self.token(">");
     }
 
-    fn add_arguments(&mut self, args: &[Id], indent: Indent) {
-        self.b.open(indent);
+    fn is_huggable(&self, e: Id) -> bool {
+        matches!(self.k(e), Kind::Lambda { .. })
+    }
+
+    fn can_hug_only_argument(&self, args: &[Id]) -> bool {
+        args.len() == 1 && self.is_huggable(args[0]) && !self.not_huggable.contains(&args[0])
+    }
+
+    fn has_hugged_block_lambda(&self, args: &[Id]) -> bool {
+        args.len() == 1
+            && matches!(self.k(args[0]), Kind::Lambda { body, .. } if matches!(self.k(*body), Kind::Block { .. }))
+    }
+
+    fn do_not_hug(&mut self, call: Id) {
+        let args: &[Id] = match self.k(self.array_base(call)) {
+            Kind::MethodCall { args, .. } => args,
+            Kind::NewClass { args, .. } => args,
+            _ => &[],
+        };
+        if self.has_hugged_block_lambda(args) {
+            self.not_huggable.insert(args[0]);
+        }
+    }
+
+    fn add_arguments(&mut self, args: &[Id], indent: Indent, hugged_indent: Indent) {
+        let tabular = args.len() % 2 == 0 && self.arguments_are_tabular(args) == 2;
+        let hug = self.can_hug_only_argument(args);
+        if hug {
+            let arg = args[0];
+            let hp = match self.hug_points.get(&arg) {
+                Some(&p) => p,
+                None => {
+                    let p = self.b.new_hug_point();
+                    self.hug_points.insert(arg, p);
+                    p
+                }
+            };
+            let hi = if self.has_hugged_block_lambda(args) {
+                Self::zero()
+            } else {
+                hugged_indent
+            };
+            self.b.open_huggable(indent, hi, hp, true);
+        } else {
+            self.b.open(indent);
+        }
         self.token("(");
         if !args.is_empty() {
-            self.b.break_unified("");
-            self.arg_list(args);
+            if tabular {
+                self.b.forced_break();
+                self.b.open(Self::zero());
+                let mut first = true;
+                let mut i = 0;
+                while i + 1 < args.len() {
+                    if !first {
+                        self.token(",");
+                        self.b.forced_break();
+                    }
+                    self.b.open(self.plus_four.clone());
+                    self.scan(args[i]);
+                    self.token(",");
+                    self.break_op(" ");
+                    self.scan(args[i + 1]);
+                    self.b.close();
+                    first = false;
+                    i += 2;
+                }
+                self.b.close();
+            } else if self.is_format_method(args) {
+                self.b.break_unified("");
+                self.b.open(Self::zero());
+                self.scan(args[0]);
+                self.token(",");
+                self.break_op(" ");
+                self.b.open(Self::zero());
+                self.arg_list(&args[1..], false);
+                self.b.close();
+                self.b.close();
+            } else {
+                self.b.break_unified("");
+                self.arg_list(args, hug);
+            }
         }
         self.token(")");
         self.b.close();
     }
 
-    fn arg_list(&mut self, args: &[Id]) {
-        self.b.open(Self::zero());
+    fn arg_list(&mut self, args: &[Id], hug: bool) {
+        if hug {
+            self.b.open_hugged_arguments();
+        } else {
+            self.b.open(Self::zero());
+        }
         let mode = if self.has_only_short_items(args) {
             BreakMode::Fill
         } else {
@@ -3052,6 +3430,151 @@ impl<'a> Visitor<'a> {
         }
         self.b.close();
     }
+
+    fn is_format_method(&self, args: &[Id]) -> bool {
+        if args.len() < 2 {
+            return false;
+        }
+        let mut string_literal = true;
+        let mut format_string = false;
+        self.scan_string_concat(args[0], &mut string_literal, &mut format_string);
+        string_literal && format_string
+    }
+
+    fn scan_string_concat(&self, e: Id, string_literal: &mut bool, format_string: &mut bool) {
+        match self.k(e) {
+            Kind::Literal {
+                lit: LitKind::String,
+            } => {
+                let s = self.source(e);
+                if has_format_specifier(s) {
+                    *format_string = true;
+                }
+            }
+            Kind::Binary { op: "+", lhs, rhs } => {
+                self.scan_string_concat(*lhs, string_literal, format_string);
+                self.scan_string_concat(*rhs, string_literal, format_string);
+            }
+            _ => *string_literal = false,
+        }
+    }
+
+    fn actual_column(&self, e: Id) -> Option<usize> {
+        let p = self.b.actual_start_column(self.start(e));
+        self.b.input.column_at(p)
+    }
+
+    fn arguments_are_tabular(&self, args: &[Id]) -> i32 {
+        if args.is_empty() {
+            return -1;
+        }
+        let mut rows: Vec<Vec<Id>> = Vec::new();
+        let mut it = 0;
+        let start0 = self.actual_column(args[0]);
+        {
+            let mut row = vec![args[it]];
+            it += 1;
+            while it < args.len() && self.actual_column(args[it]) > start0 {
+                row.push(args[it]);
+                it += 1;
+            }
+            if it >= args.len() {
+                return -1;
+            }
+            if self.row_length(&row) <= 1 {
+                return -1;
+            }
+            rows.push(row);
+        }
+        while it < args.len() {
+            let start = self.actual_column(args[it]);
+            if start != start0 {
+                return -1;
+            }
+            let mut row = vec![args[it]];
+            it += 1;
+            while it < args.len() && self.actual_column(args[it]) > start0 {
+                row.push(args[it]);
+                it += 1;
+            }
+            rows.push(row);
+        }
+        let size0 = rows[0].len();
+        if !self.expressions_are_parallel(&rows, 0, rows.len()) {
+            return -1;
+        }
+        for i in 1..size0 {
+            if !self.expressions_are_parallel(&rows, i, rows.len() / 2 + 1) {
+                return -1;
+            }
+        }
+        if rows.len() == 2 {
+            return if size0 == rows[1].len() {
+                size0 as i32
+            } else {
+                -1
+            };
+        }
+        for r in &rows[1..rows.len() - 1] {
+            if size0 != r.len() {
+                return -1;
+            }
+        }
+        if size0 < rows.last().unwrap().len() {
+            return -1;
+        }
+        size0 as i32
+    }
+
+    fn row_length(&self, row: &[Id]) -> usize {
+        let mut size = 0;
+        for &t in row {
+            match self.k(t) {
+                Kind::NewArray {
+                    inits: Some(inits), ..
+                } => size += self.row_length(inits),
+                _ => size += 1,
+            }
+        }
+        size
+    }
+
+    fn expressions_are_parallel(&self, rows: &[Vec<Id>], column: usize, at_least: usize) -> bool {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            if column >= row.len() {
+                continue;
+            }
+            let e = row[column];
+            let key = match self.k(e) {
+                Kind::Unary { expr, .. } => self.tree_kind(*expr),
+                _ => self.tree_kind(e),
+            };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        counts.values().any(|&c| c >= at_least)
+    }
+
+    /// javac Tree.Kind name for comparisons.
+    fn tree_kind(&self, e: Id) -> String {
+        match self.k(e) {
+            Kind::Literal { lit } => format!("Literal{lit:?}"),
+            Kind::Binary { op, .. } => format!("Binary{op}"),
+            Kind::CompoundAssign { op, .. } => format!("Compound{op}"),
+            Kind::Unary { op, .. } => format!("Unary{op:?}"),
+            Kind::Wildcard { kind, .. } => format!("Wildcard{kind:?}"),
+            k => format!("{:?}", std::mem::discriminant(k)),
+        }
+    }
+}
+
+fn has_format_specifier(s: &str) -> bool {
+    if s.contains('%') {
+        return true;
+    }
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(2))
+        .any(|i| b[i] == b'{' && b[i + 1].is_ascii_digit() && b[i + 2] == b'}')
 }
 
 fn is_modifier(token: &str, flags: u32) -> bool {
@@ -3133,4 +3656,81 @@ pub fn strip_indent(s: &str) -> String {
         r.push('\n');
     }
     r
+}
+
+/// TypeNameClassifier.typePrefixLength.
+pub fn type_prefix_length(parts: &[&str]) -> Option<usize> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum S {
+        Start,
+        Type,
+        FirstStatic,
+        Reject,
+        Ambiguous,
+    }
+    #[derive(Clone, Copy)]
+    enum F {
+        Upper,
+        Lower,
+        UpperCamel,
+        LowerCamel,
+    }
+    fn from(name: &str) -> F {
+        let mut first_upper = false;
+        let mut has_upper = false;
+        let mut has_lower = false;
+        let mut first = true;
+        for c in name.chars() {
+            if !c.is_alphabetic() {
+                continue;
+            }
+            if first {
+                first_upper = c.is_uppercase();
+                first = false;
+            }
+            has_upper |= c.is_uppercase();
+            has_lower |= c.is_lowercase();
+        }
+        if first_upper {
+            if has_lower || jlen(name) == 1 {
+                F::UpperCamel
+            } else {
+                F::Upper
+            }
+        } else if has_upper {
+            F::LowerCamel
+        } else {
+            F::Lower
+        }
+    }
+    let mut state = S::Start;
+    let mut type_length = None;
+    for (i, p) in parts.iter().enumerate() {
+        let f = from(p);
+        state = match state {
+            S::Start => match f {
+                F::Upper => S::Ambiguous,
+                F::LowerCamel => S::Reject,
+                F::Lower => S::Start,
+                F::UpperCamel => S::Type,
+            },
+            S::Type => match f {
+                F::UpperCamel => S::Type,
+                _ => S::FirstStatic,
+            },
+            S::FirstStatic | S::Reject => S::Reject,
+            S::Ambiguous => match f {
+                F::Upper => S::Ambiguous,
+                F::LowerCamel | F::Lower => S::Reject,
+                F::UpperCamel => S::Type,
+            },
+        };
+        if state == S::Reject {
+            break;
+        }
+        if state == S::Type || state == S::FirstStatic {
+            type_length = Some(i);
+        }
+    }
+    type_length
 }
