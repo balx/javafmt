@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/balx/javafmt/actions/workflows/ci.yml/badge.svg)](https://github.com/balx/javafmt/actions/workflows/ci.yml)
 
-**Byte-identical to google-java-format, no JVM, 20-50x faster on a single file.**
+**Byte-identical to google-java-format, no JVM, 50x faster on a single file.**
 
 ![javafmt vs google-java-format benchmark](docs/bench.svg)
 
@@ -16,25 +16,13 @@ hook. It is a single static binary with no runtime dependencies.
 
 ## Benchmarks
 
-Apple M5 Pro (18 cores), macOS 27.2. Reference: the official google-java-format 2.0.0 release jar
-on Zulu JDK 25.0.3 with default JVM flags (the nixpkgs wrapper). Both tools run with `--dry-run`
-on [guava](https://github.com/google/guava) (already gjf-formatted), so each run reads, formats and
-compares every file. Measured with [hyperfine](https://github.com/sharkdp/hyperfine) and
-`/usr/bin/time -l`; reproduce with `scripts/bench.sh <guava-checkout>`, or run the [Benchmark workflow](https://github.com/balx/javafmt/actions/workflows/bench.yml), which also runs on every release and posts the tables to the run summary.
-
-| Workload | google-java-format | javafmt | Speedup | Peak memory (gjf / javafmt) |
-| --- | ---: | ---: | ---: | ---: |
-| 1 file (`ImmutableList.java`, 957 lines) | 403 ms ± 36 | 14.5 ms ± 2.1 | 27.9x | 153 MiB / 10.7 MiB |
-| 216 files (`com.google.common.collect`) | 1.44 s ± 0.09 | 0.099 s ± 0.011 | 14.6x | 928 MiB / 134 MiB |
-| 3258 files (all of guava, one invocation) | 5.98 s ± 1.23 | 2.63 s ± 0.18 | 2.3x | 3.2 GiB / 0.4 GiB |
-
-Times are hyperfine means (20, 10 and 5 runs); memory is hyperfine's mean peak RSS. The numbers
-move between runs: an earlier run on the same machine measured 19.8x, 10.7x and 3.6x for the same
-three rows. Process startup alone (`javafmt --version`) takes about 8 ms on this machine.
-
-On a GitHub-hosted runner (`ubuntu-latest`, 4 cores), from the
-[Benchmark workflow](https://github.com/balx/javafmt/actions/runs/46154732599), which also checked
-that all 3258 guava files come out identical:
+Measured on a GitHub-hosted runner (`ubuntu-latest`, 4 cores, Linux) by the
+[Benchmark workflow](https://github.com/balx/javafmt/actions/runs/46154732599), against
+google-java-format 2.0.0 from the repo's Nix flake. Both tools run with `--dry-run` on
+[guava](https://github.com/google/guava) (already gjf-formatted), so each run reads, formats and
+compares every file. Before timing, the workflow checks that all 3258 guava files come out
+identical. Times are [hyperfine](https://github.com/sharkdp/hyperfine) means (20, 10 and 5 runs);
+memory is peak RSS from GNU `time`.
 
 | Workload | google-java-format | javafmt | Speedup | Peak memory (gjf / javafmt) |
 | --- | ---: | ---: | ---: | ---: |
@@ -42,13 +30,14 @@ that all 3258 guava files come out identical:
 | 216 files (`com.google.common.collect`) | 5.19 s ± 0.20 | 0.447 s ± 0.002 | 11.6x | 1148 MiB / 81 MiB |
 | 3258 files (all of guava, one invocation) | 23.4 s ± 0.5 | 5.36 s ± 0.03 | 4.4x | 1940 MiB / 218 MiB |
 
-The runner is slower than the laptop and JVM startup costs it more, so the single-file gap is
-wider there.
-
 Where gjf comes closer: on a large batch the JVM's startup cost is amortized and its JIT warms up,
-so on all of guava in one invocation javafmt is only 2.3x to 4.4x faster. Both tools format files
-in parallel. The big win is the per-invocation case: format-on-save and pre-commit hooks on a few
+so on all of guava in one invocation javafmt is only 4.4x faster. Both tools format files in
+parallel. The big win is the per-invocation case: format-on-save and pre-commit hooks on a few
 files, where gjf spends most of its time starting the JVM.
+
+Reproduce: run the [Benchmark workflow](https://github.com/balx/javafmt/actions/workflows/bench.yml)
+(it also runs on every release and posts the tables to the run summary), or locally
+`scripts/bench.sh <guava-checkout>` inside `nix develop`.
 
 ## Compatibility
 

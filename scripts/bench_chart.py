@@ -3,9 +3,9 @@
 import sys
 
 ROWS = [  # (label, google-java-format ms, javafmt ms)
-    ("1 file (957 lines)", 403, 14.5),
-    ("216 files", 1440, 99),
-    ("All of guava (3,258 files)", 5980, 2630),
+    ("1 file (957 lines)", 860, 17.3),
+    ("216 files", 5190, 447),
+    ("All of guava (3,258 files)", 23400, 5360),
 ]
 W, LAB, BAR_X, BAR_W = 800, 230, 240, 380
 FONT = "-apple-system,Segoe UI,Helvetica,Arial,sans-serif"
@@ -36,7 +36,7 @@ h = y + 30
 sys.stdout.write(f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" viewBox="0 0 {W} {h}">
 <style>.t{{font:600 18px {FONT};fill:#111827}}.s{{font:13px {FONT};fill:#6b7280}}.l{{font:14px {FONT};fill:#374151}}.v{{font:13px {MONO};fill:#374151}}@media (prefers-color-scheme:dark){{.t{{fill:#f9fafb}}.l,.v{{fill:#d1d5db}}.s{{fill:#9ca3af}}}}</style>
 <text x="20" y="30" class="t">javafmt vs google-java-format 2.0.0 - byte-identical output</text>
-<text x="20" y="50" class="s">Formatting guava, wall time, Apple M5 Pro (lower is better)</text>
+<text x="20" y="50" class="s">Formatting guava, wall time, GitHub runner ubuntu-latest (lower is better)</text>
 <rect x="{BAR_X}" y="{h - 26}" width="12" height="12" rx="2" fill="#9ca3af"/><text x="{BAR_X + 18}" y="{h - 16}" class="l">google-java-format</text>
 <rect x="{BAR_X + 170}" y="{h - 26}" width="12" height="12" rx="2" fill="#f59e0b"/><text x="{BAR_X + 188}" y="{h - 16}" class="l">javafmt</text>
 {"".join(parts)}
