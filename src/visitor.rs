@@ -120,6 +120,10 @@ impl<'a> Visitor<'a> {
     }
 
     pub fn scan(&mut self, id: Id) {
+        if let Kind::AnyPattern = self.k(id) {
+            self.token("_");
+            return;
+        }
         self.path.push(id);
         let previous = self.b.depth();
         self.visit(id);
@@ -141,6 +145,149 @@ impl<'a> Visitor<'a> {
             Kind::Empty => {
                 self.sync(id);
                 self.drop_empty_declarations();
+            }
+            Kind::Labeled { label, body } => {
+                self.sync(id);
+                self.b.open(Self::zero());
+                self.token(label);
+                self.token(":");
+                self.b.forced_break();
+                self.b.close();
+                self.scan(*body);
+            }
+            Kind::ExprStmt { expr } => {
+                self.sync(id);
+                self.scan(*expr);
+                self.token(";");
+            }
+            Kind::If { .. } => self.visit_if(id),
+            Kind::Assert { cond, detail } => {
+                self.sync(id);
+                self.b.open(Self::zero());
+                self.token("assert");
+                self.b.space();
+                self.b.open(if detail.is_none() {
+                    Self::zero()
+                } else {
+                    self.plus_four.clone()
+                });
+                self.b.fence_comments();
+                self.scan(*cond);
+                if let Some(d) = detail {
+                    self.break_op(" ");
+                    self.token(":");
+                    self.b.space();
+                    self.scan(*d);
+                }
+                self.b.close();
+                self.b.close();
+                self.token(";");
+            }
+            Kind::Switch { selector, cases } | Kind::SwitchExpr { selector, cases } => {
+                self.sync(id);
+                self.visit_switch(*selector, cases);
+            }
+            Kind::Case { .. } => self.visit_case(id),
+            Kind::While { cond, body } => {
+                self.sync(id);
+                self.token("while");
+                self.b.space();
+                self.token("(");
+                self.scan(self.skip_paren(*cond));
+                self.token(")");
+                self.visit_statement(*body, true, true, false);
+            }
+            Kind::DoWhile { body, cond } => {
+                self.sync(id);
+                self.token("do");
+                self.visit_statement(*body, true, true, true);
+                if matches!(self.k(*body), Kind::Block { .. }) {
+                    self.b.space();
+                } else {
+                    self.break_op(" ");
+                }
+                self.token("while");
+                self.b.space();
+                self.token("(");
+                self.scan(self.skip_paren(*cond));
+                self.token(")");
+                self.token(";");
+            }
+            Kind::For { .. } => self.visit_for(id),
+            Kind::ForEach { var, expr, body } => {
+                self.sync(id);
+                self.b.open(Self::zero());
+                self.token("for");
+                self.b.space();
+                self.token("(");
+                self.b.open(Self::zero());
+                self.visit_to_declare(
+                    DeclKind::None,
+                    Dir::Horizontal,
+                    *var,
+                    Some(*expr),
+                    ":",
+                    None,
+                );
+                self.b.close();
+                self.token(")");
+                self.b.close();
+                self.visit_statement(*body, true, true, false);
+            }
+            Kind::Break { label } | Kind::Continue { label } => {
+                let is_break = matches!(self.k(id), Kind::Break { .. });
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                self.token(if is_break { "break" } else { "continue" });
+                if let Some(l) = label {
+                    self.break_op(" ");
+                    self.token(l);
+                }
+                if is_break {
+                    self.b.close();
+                    self.token(";");
+                } else {
+                    self.token(";");
+                    self.b.close();
+                }
+            }
+            Kind::Return { expr } => {
+                self.sync(id);
+                self.token("return");
+                if let Some(e) = expr {
+                    self.b.space();
+                    self.scan(*e);
+                }
+                self.token(";");
+            }
+            Kind::Throw { expr } => {
+                self.sync(id);
+                self.token("throw");
+                self.b.space();
+                self.scan(*expr);
+                self.token(";");
+            }
+            Kind::Try { .. } => self.visit_try(id),
+            Kind::Catch { .. } => panic!("expected manual descent into catch trees"),
+            Kind::Synchronized { lock, block } => {
+                self.sync(id);
+                self.token("synchronized");
+                self.b.space();
+                self.token("(");
+                self.b.open(self.plus_four.clone());
+                self.b.break_unified("");
+                self.scan(self.skip_paren(*lock));
+                self.b.close();
+                self.token(")");
+                self.b.space();
+                self.scan(*block);
+            }
+            Kind::Yield { value } => {
+                self.sync(id);
+                self.token("yield");
+                self.b.space();
+                self.scan(*value);
+                self.token(";");
             }
             Kind::Ident { name } => {
                 self.sync(id);
@@ -203,6 +350,7 @@ impl<'a> Visitor<'a> {
                 }
                 self.b.close();
             }
+            Kind::UnionType { .. } => panic!("expected manual descent into union types"),
             Kind::AnnotatedType { annos, underlying } => {
                 self.sync(id);
                 match self.k(*underlying) {
@@ -253,6 +401,47 @@ impl<'a> Visitor<'a> {
                 self.b.close();
             }
             Kind::Modifiers { .. } => panic!("expected manual descent into modifiers"),
+            Kind::BindingPattern { var } => {
+                self.sync(id);
+                let v = self.ast.var(*var);
+                self.declare_one(
+                    DeclKind::Parameter,
+                    Dir::Horizontal,
+                    Some(v.mods),
+                    v.ty,
+                    &v.name,
+                    "",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Kind::RecordPattern {
+                deconstructor,
+                nested,
+            } => {
+                self.scan(*deconstructor);
+                self.b.open(self.plus_four.clone());
+                self.token("(");
+                self.b.break_unified("");
+                let mut first = true;
+                for &p in nested {
+                    if !first {
+                        self.token(",");
+                        self.break_op(" ");
+                    }
+                    first = false;
+                    self.scan(p);
+                }
+                self.b.close();
+                self.token(")");
+            }
+            Kind::AnyPattern => self.token("_"),
+            Kind::ConstantLabel { expr } => self.scan(*expr),
+            Kind::PatternLabel { pattern } => self.scan(*pattern),
+            Kind::DefaultLabel => self.token("default"),
             Kind::Module { .. } => self.visit_module(id),
             Kind::Exports { pkg, modules } => {
                 self.visit_directive("exports", "to", *pkg, modules.as_deref())
@@ -297,6 +486,13 @@ impl<'a> Visitor<'a> {
         if self.b.error.is_none() {
             let msg = "javafmt cannot format this syntax yet";
             self.b.error = Some(FormatError::at(self.src, self.start(id), msg));
+        }
+    }
+
+    fn skip_paren(&self, id: Id) -> Id {
+        match self.k(id) {
+            Kind::Parens { expr } => *expr,
+            _ => id,
         }
     }
 
@@ -1325,6 +1521,25 @@ impl<'a> Visitor<'a> {
         }
     }
 
+    fn visit_statement(
+        &mut self,
+        id: Id,
+        collapse_empty: bool,
+        allow_leading: bool,
+        allow_trailing: bool,
+    ) {
+        self.sync(id);
+        if matches!(self.k(id), Kind::Block { .. }) {
+            self.b.space();
+            self.visit_block(id, collapse_empty, allow_leading, allow_trailing);
+        } else {
+            self.b.open(self.plus_two.clone());
+            self.break_op(" ");
+            self.scan(id);
+            self.b.close();
+        }
+    }
+
     fn visit_statements(&mut self, stmts: &[Id]) {
         let mut first = true;
         self.drop_empty_declarations();
@@ -1346,6 +1561,373 @@ impl<'a> Visitor<'a> {
                 self.scan(tree);
             }
         }
+    }
+
+    fn visit_if(&mut self, id: Id) {
+        self.sync(id);
+        let mut exprs = Vec::new();
+        let mut stmts = Vec::new();
+        let mut node = id;
+        loop {
+            let Kind::If { cond, then, els } = self.k(node) else {
+                unreachable!()
+            };
+            exprs.push(*cond);
+            stmts.push(*then);
+            match els {
+                Some(e) if matches!(self.k(*e), Kind::If { .. }) => node = *e,
+                _ => break,
+            }
+        }
+        let Kind::If { els: last_else, .. } = self.k(node) else {
+            unreachable!()
+        };
+        self.b.open(Self::zero());
+        let mut after_first = false;
+        let mut following_block = false;
+        let n = exprs.len();
+        for i in 0..n {
+            if after_first {
+                if following_block {
+                    self.b.space();
+                } else {
+                    self.b.forced_break();
+                }
+                self.token("else");
+                self.b.space();
+            }
+            self.token("if");
+            self.b.space();
+            self.token("(");
+            self.scan(self.skip_paren(exprs[i]));
+            self.token(")");
+            let only_clause = n == 1 && last_else.is_none();
+            let trailing_clauses = i < n - 1 || last_else.is_some();
+            self.visit_statement(stmts[i], only_clause, true, trailing_clauses);
+            following_block = matches!(self.k(stmts[i]), Kind::Block { .. });
+            after_first = true;
+        }
+        if let Some(e) = last_else {
+            if following_block {
+                self.b.space();
+            } else {
+                self.b.forced_break();
+            }
+            self.token("else");
+            self.visit_statement(*e, false, true, false);
+        }
+        self.b.close();
+    }
+
+    fn visit_for(&mut self, id: Id) {
+        let Kind::For {
+            init,
+            cond,
+            update,
+            body,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        self.sync(id);
+        self.token("for");
+        self.b.space();
+        self.token("(");
+        self.b.open(self.plus_four.clone());
+        self.b.fence_comments();
+        self.b.open(
+            if init.len() > 1 && matches!(self.k(init[0]), Kind::ExprStmt { .. }) {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            },
+        );
+        if !init.is_empty() {
+            if self.ast.is_variable(init[0]) {
+                let mut i = 1;
+                let frags = self.variable_fragments(init, &mut i, init[0]);
+                self.visit_variables(&frags, DeclKind::None, Dir::Horizontal);
+            } else {
+                let mut first = true;
+                self.b.open(Self::zero());
+                for &t in init {
+                    if !first {
+                        self.token(",");
+                        self.break_op(" ");
+                    }
+                    let Kind::ExprStmt { expr } = self.k(t) else {
+                        unreachable!()
+                    };
+                    self.scan(*expr);
+                    first = false;
+                }
+                self.token(";");
+                self.b.close();
+            }
+        } else {
+            self.token(";");
+        }
+        self.b.close();
+        self.break_op(" ");
+        self.scan_opt(*cond);
+        self.token(";");
+        if !update.is_empty() {
+            self.break_op(" ");
+            self.b.open(if update.len() <= 1 {
+                Self::zero()
+            } else {
+                self.plus_four.clone()
+            });
+            let mut first = true;
+            for &u in update {
+                if !first {
+                    self.token(",");
+                    self.break_fill(" ");
+                }
+                let Kind::ExprStmt { expr } = self.k(u) else {
+                    unreachable!()
+                };
+                self.scan(*expr);
+                first = false;
+            }
+            self.b.guess_token(";");
+            self.b.close();
+        } else {
+            self.b.space();
+        }
+        self.b.close();
+        self.token(")");
+        self.visit_statement(*body, true, true, false);
+    }
+
+    fn visit_switch(&mut self, selector: Id, cases: &[Id]) {
+        self.token("switch");
+        self.b.space();
+        self.token("(");
+        self.scan(self.skip_paren(selector));
+        self.token(")");
+        self.b.space();
+        self.token_break_trailing_comment("{", self.plus_two.clone());
+        self.b.blank_line_wanted(BlankLine::No);
+        self.b.open(self.plus_two.clone());
+        let mut first = true;
+        for &c in cases {
+            if !first {
+                self.b.blank_line_wanted(BlankLine::Preserve);
+            }
+            self.scan(c);
+            first = false;
+        }
+        self.b.close();
+        self.b.forced_break();
+        self.b.blank_line_wanted(BlankLine::No);
+        self.token_i("}", self.plus_four.clone());
+    }
+
+    fn visit_case(&mut self, id: Id) {
+        let Kind::Case {
+            labels,
+            guard,
+            rule,
+            stmts,
+            body,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        self.sync(id);
+        self.b.forced_break();
+        let is_default = labels.len() == 1 && matches!(self.k(labels[0]), Kind::DefaultLabel);
+        self.b.open(if *rule {
+            self.plus_four.clone()
+        } else {
+            Self::zero()
+        });
+        if is_default {
+            self.token_i("default", Self::zero());
+        } else {
+            self.token_i("case", Self::zero());
+            self.b.open(Self::zero());
+            self.b.space();
+            let mut first = true;
+            for &l in labels {
+                if !first {
+                    self.token(",");
+                    self.break_op(" ");
+                }
+                self.scan(l);
+                first = false;
+            }
+            self.b.close();
+        }
+        if let Some(g) = guard {
+            self.break_fill(" ");
+            self.token("when");
+            self.b.space();
+            self.scan(*g);
+        }
+        if !*rule {
+            self.token(":");
+            self.b.open(self.plus_two.clone());
+            self.visit_statements(stmts);
+            self.b.close();
+            self.b.close();
+        } else {
+            self.b.space();
+            self.token("-");
+            self.token(">");
+            let body = body.unwrap();
+            if matches!(self.k(body), Kind::Block { .. }) {
+                self.b.close();
+                self.b.space();
+                self.visit_block(body, true, false, false);
+            } else {
+                self.break_op(" ");
+                self.scan(body);
+                self.b.close();
+            }
+            self.b.guess_token(";");
+        }
+    }
+
+    fn visit_try(&mut self, id: Id) {
+        let Kind::Try {
+            resources,
+            block,
+            catches,
+            finally,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        self.sync(id);
+        self.b.open(Self::zero());
+        self.token("try");
+        self.b.space();
+        if !resources.is_empty() {
+            self.token("(");
+            self.b.open(if resources.len() > 1 {
+                self.plus_four.clone()
+            } else {
+                Self::zero()
+            });
+            self.b.fence_comments();
+            let mut first = true;
+            for &r in resources {
+                if !first {
+                    self.b.forced_break();
+                }
+                if let Kind::Variable(v) = self.k(r) {
+                    let dir = self.field_annotation_direction(v.mods);
+                    self.declare_one(
+                        DeclKind::Parameter,
+                        dir,
+                        Some(v.mods),
+                        v.ty,
+                        &v.name,
+                        "",
+                        "=",
+                        v.init,
+                        None,
+                        None,
+                        None,
+                    );
+                } else {
+                    self.scan(r);
+                }
+                if self.b.peek_is(";") {
+                    self.token(";");
+                    self.b.space();
+                }
+                first = false;
+            }
+            if self.b.peek_is(";") {
+                self.token(";");
+                self.b.space();
+            }
+            self.token(")");
+            self.b.close();
+            self.b.space();
+        }
+        let trailing = !catches.is_empty() || finally.is_some();
+        self.visit_block(*block, !trailing, true, trailing);
+        for (i, &c) in catches.iter().enumerate() {
+            let trailing = i < catches.len() - 1 || finally.is_some();
+            self.visit_catch_clause(c, trailing);
+        }
+        if let Some(f) = finally {
+            self.b.space();
+            self.token("finally");
+            self.b.space();
+            self.visit_block(*f, false, true, false);
+        }
+        self.b.close();
+    }
+
+    fn visit_catch_clause(&mut self, id: Id, allow_trailing_blank: bool) {
+        let Kind::Catch { param, block } = self.k(id) else {
+            unreachable!()
+        };
+        self.sync(id);
+        self.b.space();
+        self.token("catch");
+        self.b.space();
+        self.token("(");
+        self.b.open(self.plus_four.clone());
+        self.b.fence_comments();
+        let v = self.ast.var(*param);
+        if matches!(v.ty.map(|t| self.k(t)), Some(Kind::UnionType { .. })) {
+            self.b.open(Self::zero());
+            self.visit_union_type(*param);
+            self.b.close();
+        } else {
+            self.break_fill("");
+            self.b.open(Self::zero());
+            self.scan(*param);
+            self.b.close();
+        }
+        self.b.close();
+        self.token(")");
+        self.b.space();
+        self.visit_block(*block, false, true, allow_trailing_blank);
+    }
+
+    fn visit_union_type(&mut self, decl: Id) {
+        let v = self.ast.var(decl);
+        let Kind::UnionType { alts } = self.k(v.ty.unwrap()) else {
+            unreachable!()
+        };
+        self.b.open(Self::zero());
+        self.sync(decl);
+        self.visit_and_break_modifiers(v.mods, Dir::Horizontal, None);
+        let mut first = true;
+        for &t in &alts[..alts.len() - 1] {
+            if !first {
+                self.break_op(" ");
+                self.token("|");
+                self.b.space();
+            }
+            first = false;
+            self.scan(t);
+        }
+        self.break_op(" ");
+        self.token("|");
+        self.b.space();
+        let last = *alts.last().unwrap();
+        self.declare_one(
+            DeclKind::None,
+            Dir::Horizontal,
+            None,
+            Some(last),
+            &v.name,
+            "",
+            "=",
+            v.init,
+            None,
+            None,
+            None,
+        );
+        self.b.close();
     }
 
     // ---- lambdas ----
