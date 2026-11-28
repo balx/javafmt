@@ -1,6 +1,8 @@
 //! google-java-format's own formatter testdata, run through javafmt.
 //!
-//! `tests/testdata` and `tests/testjavadoc` hold a vendored subset.
+//! - `tests/testdata` and `tests/testjavadoc` hold a vendored subset (always run).
+//! - The full set runs too when a google-java-format v2.0.0 checkout is available at `$GJF_SRC`
+//!   or `~/.cache/javafmt/gjf`; otherwise that part is skipped with a message.
 //!
 //! Modes match gjf's tests: testdata uses FormatterIntegrationTest's settings (cleanups off,
 //! imports untouched, modifiers reordered, long strings reflowed); testjavadoc uses
@@ -78,4 +80,30 @@ fn vendored_testdata() {
 fn vendored_testjavadoc() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testjavadoc");
     check("vendored testjavadoc", &dir, &javadoc_options());
+}
+
+fn gjf_resources() -> Option<PathBuf> {
+    let root = std::env::var_os("GJF_SRC").map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/javafmt/gjf"))
+    })?;
+    let dir = root.join("core/src/test/resources/com/google/googlejavaformat/java");
+    dir.is_dir().then_some(dir)
+}
+
+#[test]
+fn full_gjf_testdata() {
+    let Some(res) = gjf_resources() else {
+        eprintln!(
+            "SKIPPED full_gjf_testdata: no google-java-format v2.0.0 checkout at $GJF_SRC or \
+             ~/.cache/javafmt/gjf (git clone --depth 1 --branch v2.0.0 \
+             https://github.com/google/google-java-format)"
+        );
+        return;
+    };
+    check("gjf testdata", &res.join("testdata"), &testdata_options());
+    check(
+        "gjf testjavadoc",
+        &res.join("testjavadoc"),
+        &javadoc_options(),
+    );
 }
