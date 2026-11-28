@@ -6,11 +6,13 @@ use crate::builder::reformat_parameter_comment;
 use crate::doc::CommentRewriter;
 use crate::input::Input;
 use crate::text::{self, jlen};
+use std::collections::HashSet;
 
 pub struct CommentsHelper<'a> {
     pub input: &'a Input,
     pub line_separator: &'static str,
     pub options: &'a Options,
+    pub markdown_javadoc_positions: HashSet<usize>,
 }
 
 impl CommentRewriter for CommentsHelper<'_> {
@@ -21,8 +23,22 @@ impl CommentRewriter for CommentsHelper<'_> {
             return tok.text.clone();
         }
         let column0 = column0.max(0) as usize;
+        let mut txt = tok.text.clone();
+        if tok.is_javadoc_comment() && self.options.format_javadoc {
+            if txt.starts_with("///") {
+                if self.markdown_javadoc_positions.contains(&tok.position) {
+                    return crate::javadoc::format_javadoc(
+                        &txt,
+                        column0,
+                        self.options.max_line_length,
+                    );
+                }
+            } else {
+                txt = crate::javadoc::format_javadoc(&txt, column0, self.options.max_line_length);
+            }
+        }
         let mut lines: Vec<String> = Vec::new();
-        for line in text::lines_with_terminators(&tok.text) {
+        for line in text::lines_with_terminators(&txt) {
             if tok.is_slash_slash_comment() {
                 lines.push(text::ws_trim(line).to_string());
             } else {
@@ -30,7 +46,7 @@ impl CommentRewriter for CommentsHelper<'_> {
             }
         }
         if tok.is_slash_slash_comment() {
-            return self.indent_line_comments(lines, column0);
+            return self.indent_line_comments(tok.position, lines, column0);
         }
         if let Some(p) = reformat_parameter_comment(tok) {
             return p;
@@ -76,8 +92,8 @@ impl CommentsHelper<'_> {
         b
     }
 
-    fn indent_line_comments(&self, lines: Vec<String>, column0: usize) -> String {
-        let lines = self.wrap_line_comments(lines, column0);
+    fn indent_line_comments(&self, position: usize, lines: Vec<String>, column0: usize) -> String {
+        let lines = self.wrap_line_comments(position, lines, column0);
         let mut b = String::new();
         b.push_str(text::java_trim(&lines[0]));
         let indent = self.indent_string(column0);
@@ -89,7 +105,15 @@ impl CommentsHelper<'_> {
         b
     }
 
-    fn wrap_line_comments(&self, lines: Vec<String>, column0: usize) -> Vec<String> {
+    fn wrap_line_comments(
+        &self,
+        position: usize,
+        lines: Vec<String>,
+        column0: usize,
+    ) -> Vec<String> {
+        if self.markdown_javadoc_positions.contains(&position) {
+            return lines;
+        }
         let max = self.options.max_line_length;
         let mut result = Vec::new();
         for mut line in lines {

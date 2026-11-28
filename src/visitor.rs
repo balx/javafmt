@@ -42,6 +42,7 @@ pub struct Visitor<'a> {
     type_annotation_simple_names: HashSet<String>,
     hug_points: HashMap<Id, u32>,
     not_huggable: HashSet<Id>,
+    pub markdown_javadoc_positions: HashSet<usize>,
 }
 
 const LOG_METHODS: &[&str] = &[
@@ -85,6 +86,7 @@ impl<'a> Visitor<'a> {
             type_annotation_simple_names: HashSet::new(),
             hug_points: HashMap::new(),
             not_huggable: HashSet::new(),
+            markdown_javadoc_positions: HashSet::new(),
         }
     }
 
@@ -652,6 +654,7 @@ impl<'a> Visitor<'a> {
         else {
             unreachable!()
         };
+        self.record_markdown_javadoc_position(id);
         let mut after_first_token = false;
         if let Some(p) = pkg {
             let Kind::Package { annotations, name } = self.k(*p) else {
@@ -727,6 +730,14 @@ impl<'a> Visitor<'a> {
         None
     }
 
+    fn record_markdown_javadoc_position(&mut self, id: Id) {
+        if let Some(pos) = self.javadoc_position(id) {
+            if self.src[pos..].starts_with("///") {
+                self.markdown_javadoc_positions.insert(pos);
+            }
+        }
+    }
+
     fn has_javadoc(&self, id: Id) -> bool {
         self.javadoc_position(id).is_some()
     }
@@ -741,6 +752,7 @@ impl<'a> Visitor<'a> {
             self.b.close();
             return;
         }
+        self.record_markdown_javadoc_position(id);
         match c.kind {
             ClassKind::Annotation => self.visit_annotation_type(id),
             ClassKind::Class | ClassKind::Interface => self.visit_class_declaration(id),
@@ -936,6 +948,7 @@ impl<'a> Visitor<'a> {
     }
 
     fn visit_enum_constant_declaration(&mut self, id: Id) {
+        self.record_markdown_javadoc_position(id);
         let v = self.ast.var(id);
         let (_, annos) = self.ast.mods(v.mods);
         for &a in annos {
@@ -1339,6 +1352,7 @@ impl<'a> Visitor<'a> {
         else {
             unreachable!()
         };
+        self.record_markdown_javadoc_position(id);
         for &a in annos {
             self.scan(a);
             self.b.forced_break();
@@ -2282,6 +2296,7 @@ impl<'a> Visitor<'a> {
     // ---- methods ----
 
     fn visit_method(&mut self, id: Id) {
+        self.record_markdown_javadoc_position(id);
         self.sync(id);
         let m = self.ast.method(id);
         let all_annos = self.ast.mods(m.mods).1;
@@ -2546,6 +2561,9 @@ impl<'a> Visitor<'a> {
     fn visit_variables(&mut self, fragments: &[Id], kind: DeclKind, dir: Dir) {
         if fragments.len() == 1 {
             let f = fragments[0];
+            if kind == DeclKind::Field {
+                self.record_markdown_javadoc_position(f);
+            }
             let v = self.ast.var(f);
             let twd = v.ty.map(|t| self.extract_dims(t, true));
             self.declare_one(

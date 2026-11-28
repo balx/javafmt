@@ -23,6 +23,8 @@ Options:
     File name to use for diagnostics when formatting standard input (default is <stdin>).
   --max-line-length
     Maximum line length (default is 100).
+  --skip-javadoc-formatting
+    Do not reformat javadoc.
   --dry-run, -n
     Prints the paths of the files whose contents would change if the formatter were run normally.
   --set-exit-if-changed
@@ -112,6 +114,7 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
             "-i" | "-r" | "-replace" | "--replace" => p.in_place = true,
             "--version" | "-version" | "-v" => p.version = true,
             "--help" | "-help" | "-h" => p.help = true,
+            "--skip-javadoc-formatting" => options.format_javadoc = false,
             "--max-line-length" => {
                 let n = parse_int(get_value(value)?, &flag)?;
                 if n == 0 || n > 999 {

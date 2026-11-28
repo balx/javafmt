@@ -1,6 +1,7 @@
 //! google-java-format's own formatter testdata, run through javafmt.
 //!
-//! `tests/testdata` holds a vendored subset, formatted with the default options.
+//! `tests/testdata` and `tests/testjavadoc` hold a vendored subset, formatted with the default
+//! options.
 
 use javafmt::Options;
 use std::path::{Path, PathBuf};
@@ -50,4 +51,10 @@ fn check(label: &str, dir: &Path, options: &Options) {
 fn vendored_testdata() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata");
     check("vendored testdata", &dir, &Options::default());
+}
+
+#[test]
+fn vendored_testjavadoc() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testjavadoc");
+    check("vendored testjavadoc", &dir, &Options::default());
 }

@@ -9,12 +9,14 @@ pub mod builder;
 pub mod comments;
 pub mod doc;
 pub mod input;
+pub mod javadoc;
 pub mod lexer;
 pub mod output;
 pub mod parser;
 pub mod text;
 pub mod visitor;
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// An error that prevented formatting (FormatterDiagnostic).
@@ -96,12 +98,14 @@ impl std::error::Error for FormatError {}
 #[derive(Clone, Debug)]
 pub struct Options {
     pub max_line_length: usize,
+    pub format_javadoc: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             max_line_length: 100,
+            format_javadoc: true,
         }
     }
 }
@@ -141,11 +145,13 @@ fn format_source(source: &str, options: &Options) -> Result<String, FormatError>
     if let Some(e) = v.b.error.take() {
         return Err(e);
     }
+    let markdown: HashSet<usize> = std::mem::take(&mut v.markdown_javadoc_positions);
     let line_separator = text::guess_line_separator(source);
     let helper = comments::CommentsHelper {
         input: &input,
         line_separator,
         options,
+        markdown_javadoc_positions: markdown,
     };
     let mut tags = std::mem::take(&mut v.b.tags);
     let actions = doc::solve(&doc, options.max_line_length as i32, &helper, &mut tags);
