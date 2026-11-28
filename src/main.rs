@@ -1,6 +1,6 @@
 //! Command-line interface, compatible with google-java-format's.
 
-use javafmt::{CharRange, FormatError, Options, text};
+use javafmt::{CharRange, FormatError, Options, Style, text};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,6 +21,14 @@ Options:
     Format stdin -> stdout
   --assume-filename, -assume-filename
     File name to use for diagnostics when formatting standard input (default is <stdin>).
+  --google-style, -google-style
+    Use Google Style (2-space indentation). This is the default; if both --aosp and
+    --google-style are given, the last one wins.
+  --aosp, -aosp, -a
+    Use AOSP style instead of Google Style (4-space indentation).
+  --style
+    Use the given style, either \"google\" or \"aosp\". This is equivalent to
+    --google-style and --aosp, respectively. If multiple style options are given, the last one wins.
   --max-line-length
     Maximum line length (default is 100).
   --fix-imports-only
@@ -168,6 +176,13 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
                 let v = get_value(value)?;
                 p.lengths.push(parse_int(v, &flag)?);
             }
+            "--google-style" | "-google-style" => options.style = Style::Google,
+            "--aosp" | "-aosp" | "-a" => options.style = Style::Aosp,
+            "--style" => match get_value(value)?.as_str() {
+                "google" => options.style = Style::Google,
+                "aosp" => options.style = Style::Aosp,
+                s => return Err(format!("invalid style value: {s}")),
+            },
             "--version" | "-version" | "-v" => p.version = true,
             "--help" | "-help" | "-h" => p.help = true,
             "--fix-imports-only" => p.fix_imports_only = true,

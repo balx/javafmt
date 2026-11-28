@@ -186,7 +186,7 @@ pub fn apply(
         step(&mut cur, &mut cur_ranges, reps);
     }
     if options.sort_imports {
-        let reps = imports::find_import_order_replacements(&cur)?;
+        let reps = imports::find_import_order_replacements(&cur, options.style)?;
         step(&mut cur, &mut cur_ranges, reps);
     }
     if cur.is_empty() && !ranges.is_empty() {

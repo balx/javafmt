@@ -97,9 +97,16 @@ impl fmt::Display for FormatError {
 
 impl std::error::Error for FormatError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Google,
+    Aosp,
+}
+
 /// Formatter options (JavaFormatterOptions plus the CLI's pass toggles).
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub style: Style,
     pub max_line_length: usize,
     pub format_javadoc: bool,
     pub reorder_modifiers: bool,
@@ -112,6 +119,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            style: Style::Google,
             max_line_length: 100,
             format_javadoc: true,
             reorder_modifiers: true,
@@ -119,6 +127,15 @@ impl Default for Options {
             sort_imports: true,
             remove_unused_imports: true,
             reflow_long_strings: true,
+        }
+    }
+}
+
+impl Options {
+    pub fn indent_multiplier(&self) -> i32 {
+        match self.style {
+            Style::Google => 1,
+            Style::Aosp => 2,
         }
     }
 }
@@ -195,7 +212,7 @@ pub fn format_replacements(
     let input = input::Input::new(source)?;
     let ast = parser::parse(source, &input.toks)?;
     let builder = builder::LayoutBuilder::new(&input);
-    let mut v = visitor::Visitor::new(&ast, builder, source, 1);
+    let mut v = visitor::Visitor::new(&ast, builder, source, options.indent_multiplier());
     v.scan(ast.root);
     v.b.sync(source.len());
     v.b.drain();

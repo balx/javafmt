@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::input::{self, Tok};
 use crate::lexer::{self, RawKind};
 use crate::output::Replacement;
-use crate::{FormatError, parser, text};
+use crate::{FormatError, Style, parser, text};
 use std::collections::{BTreeMap, HashSet};
 
 // ---- ImportOrderer ----
@@ -24,6 +24,26 @@ struct Import {
 }
 
 impl Import {
+    fn top_level(&self) -> &str {
+        self.imported.split('.').next().unwrap()
+    }
+    fn is_android(&self) -> bool {
+        [
+            "android.",
+            "androidx.",
+            "dalvik.",
+            "libcore.",
+            "com.android.",
+        ]
+        .iter()
+        .any(|p| self.imported.starts_with(p))
+    }
+    fn is_java(&self) -> bool {
+        matches!(self.top_level(), "java" | "javax")
+    }
+    fn is_third_party(&self) -> bool {
+        !(self.is_android() || self.is_java())
+    }
     fn render(&self, sep: &str) -> String {
         let mut sb = String::from("import ");
         match self.ty {
@@ -74,7 +94,10 @@ fn eof(pos: usize) -> Tok {
     }
 }
 
-pub fn find_import_order_replacements(text: &str) -> Result<Vec<Replacement>, FormatError> {
+pub fn find_import_order_replacements(
+    text: &str,
+    style: Style,
+) -> Result<Vec<Replacement>, FormatError> {
     let toks = toks_until_class(text);
     let sep = text::guess_line_separator(text);
     let tok_at = |i: usize| toks.get(i).map(|t| t.text.as_str()).unwrap_or("");
@@ -113,7 +136,7 @@ pub fn find_import_order_replacements(text: &str) -> Result<Vec<Replacement>, Fo
     // scanImports
     let mut i = first_import;
     let mut after_last_import = i;
-    let mut imports: BTreeMap<(ImportType, String), Import> = BTreeMap::new();
+    let mut imports: BTreeMap<(ImportType, u8, u8, u8, String), Import> = BTreeMap::new();
     while i < toks.len() && tok_at(i) == "import" {
         i += 1;
         if is_space(i) {
@@ -190,7 +213,16 @@ pub fn find_import_order_replacements(text: &str) -> Result<Vec<Replacement>, Fo
             trailing,
             ty,
         };
-        let key = (imp.ty, imp.imported.clone());
+        let key = match style {
+            Style::Google => (imp.ty, 0, 0, 0, imp.imported.clone()),
+            Style::Aosp => (
+                imp.ty,
+                (!imp.is_android()) as u8,
+                (!imp.is_third_party()) as u8,
+                (!imp.is_java()) as u8,
+                imp.imported.clone(),
+            ),
+        };
         imports.entry(key).or_insert(imp);
         after_last_import = i;
         while is_newline(i) || is_space(i) {
@@ -214,7 +246,15 @@ pub fn find_import_order_replacements(text: &str) -> Result<Vec<Replacement>, Fo
     let list: Vec<&Import> = imports.values().collect();
     let mut prev = list[0];
     for &curr in &list {
-        if prev.ty != curr.ty {
+        let blank = match style {
+            Style::Google => prev.ty != curr.ty,
+            Style::Aosp => {
+                prev.ty != curr.ty
+                    || (prev.is_android() && !curr.is_android())
+                    || prev.top_level() != curr.top_level()
+            }
+        };
+        if blank {
             replacement.push_str(sep);
         }
         replacement.push_str(&curr.render(sep));
