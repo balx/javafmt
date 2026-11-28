@@ -1,7 +1,6 @@
 // Copyright 2015 Google Inc. Licensed under the Apache License, Version 2.0.
 // Port of com.google.googlejavaformat.java.JavaInputAstVisitor.
 
-use crate::FormatError;
 use crate::ast::*;
 use crate::builder::{BlankLine, LayoutBuilder};
 use crate::doc::{BreakMode, Indent, TagId};
@@ -293,11 +292,112 @@ impl<'a> Visitor<'a> {
                 self.sync(id);
                 self.token(name);
             }
-            Kind::Select { .. } => {
+            Kind::Select { .. } | Kind::ArrayAccess { .. } => {
+                self.sync(id);
+                self.visit_dot(id);
+            }
+            Kind::MethodCall { .. } => {
                 self.sync(id);
                 self.visit_dot(id);
             }
             Kind::Literal { .. } => self.visit_literal(id),
+            Kind::Parens { expr } => {
+                self.token("(");
+                self.scan(*expr);
+                self.token(")");
+            }
+            Kind::Assign { lhs, rhs } => {
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                self.scan(*lhs);
+                self.b.space();
+                self.split_token("=");
+                self.break_op(" ");
+                self.scan(*rhs);
+                self.b.close();
+            }
+            Kind::CompoundAssign { op, lhs, rhs } => {
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                self.scan(*lhs);
+                self.b.space();
+                self.split_token(op);
+                self.break_op(" ");
+                self.scan(*rhs);
+                self.b.close();
+            }
+            Kind::Unary { op, expr } => {
+                self.sync(id);
+                let name = op.name();
+                if op.is_postfix() {
+                    self.scan(*expr);
+                    self.split_token(name);
+                } else {
+                    self.split_token(name);
+                    if self.ambiguous_unary_operator(*op, *expr) {
+                        self.b.space();
+                    }
+                    self.scan(*expr);
+                }
+            }
+            Kind::Binary { .. } => self.visit_binary(id),
+            Kind::Conditional { cond, t, f } => {
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                self.scan(*cond);
+                self.break_op(" ");
+                self.token("?");
+                self.b.space();
+                self.scan(*t);
+                self.break_op(" ");
+                self.token(":");
+                self.b.space();
+                self.scan(*f);
+                self.b.close();
+            }
+            Kind::InstanceOf { expr, pattern } => {
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                self.scan(*expr);
+                self.break_op(" ");
+                self.b.open(Self::zero());
+                self.token("instanceof");
+                self.break_op(" ");
+                self.scan(*pattern);
+                self.b.close();
+                self.b.close();
+            }
+            Kind::TypeCast { ty, expr } => {
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                self.token("(");
+                self.scan(*ty);
+                self.token(")");
+                self.break_op(" ");
+                self.scan(*expr);
+                self.b.close();
+            }
+            Kind::Lambda { .. } => self.visit_lambda(id),
+            Kind::MemberRef {
+                expr,
+                name,
+                is_new,
+                targs,
+            } => {
+                self.b.open(self.plus_four.clone());
+                self.scan(*expr);
+                self.b.break_unified("");
+                self.b.op("::");
+                self.add_type_arguments(targs, self.plus_four.clone());
+                if *is_new {
+                    self.token("new");
+                } else {
+                    self.token(name);
+                }
+                self.b.close();
+            }
+            Kind::NewClass { .. } => self.visit_new_class(id),
+            Kind::NewArray { .. } => self.visit_new_array(id),
             Kind::PrimitiveType { name } => {
                 self.sync(id);
                 self.token(name);
@@ -351,6 +451,21 @@ impl<'a> Visitor<'a> {
                 self.b.close();
             }
             Kind::UnionType { .. } => panic!("expected manual descent into union types"),
+            Kind::IntersectionType { bounds } => {
+                self.sync(id);
+                self.b.open(self.plus_four.clone());
+                let mut first = true;
+                for &t in bounds {
+                    if !first {
+                        self.break_fill(" ");
+                        self.token("&");
+                        self.b.space();
+                    }
+                    self.scan(t);
+                    first = false;
+                }
+                self.b.close();
+            }
             Kind::AnnotatedType { annos, underlying } => {
                 self.sync(id);
                 match self.k(*underlying) {
@@ -477,15 +592,6 @@ impl<'a> Visitor<'a> {
             }
             Kind::Import { .. } => self.visit_import(id),
             Kind::Package { .. } => {}
-            _ => self.unsupported(id),
-        }
-    }
-
-    /// Reports syntax that this version of the visitor cannot lay out yet.
-    fn unsupported(&mut self, id: Id) {
-        if self.b.error.is_none() {
-            let msg = "javafmt cannot format this syntax yet";
-            self.b.error = Some(FormatError::at(self.src, self.start(id), msg));
         }
     }
 
@@ -493,6 +599,12 @@ impl<'a> Visitor<'a> {
         match self.k(id) {
             Kind::Parens { expr } => *expr,
             _ => id,
+        }
+    }
+
+    fn split_token(&mut self, op: &str) {
+        for i in 0..op.len() {
+            self.token(&op[i..i + 1]);
         }
     }
 
@@ -1361,6 +1473,102 @@ impl<'a> Visitor<'a> {
 
     // ---- arrays ----
 
+    fn visit_new_array(&mut self, id: Id) {
+        let Kind::NewArray {
+            elem,
+            dims,
+            inits,
+            dim_annos,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        if let Some(elem) = elem {
+            self.b.open(self.plus_four.clone());
+            self.token("new");
+            self.b.space();
+            let (base, extracted) = self.extract_dims(*elem, true);
+            let mut dim_exprs: std::collections::VecDeque<Id> = dims.iter().copied().collect();
+            let mut annotations: std::collections::VecDeque<Vec<Id>> =
+                std::collections::VecDeque::new();
+            annotations.push_back(Vec::new());
+            annotations.extend(dim_annos.iter().cloned());
+            annotations.extend(extracted);
+            self.scan_opt(base);
+            self.b.open(Self::zero());
+            self.maybe_add_dims(&mut dim_exprs, &mut annotations);
+            self.b.close();
+            self.b.close();
+        }
+        if let Some(inits) = inits {
+            if elem.is_some() {
+                self.b.space();
+            }
+            self.visit_array_initializer(inits);
+        }
+    }
+
+    fn visit_array_initializer(&mut self, exprs: &[Id]) {
+        if exprs.is_empty() {
+            self.token_break_trailing_comment("{", self.plus_two.clone());
+            if self.b.peek_is(",") {
+                self.token(",");
+            }
+            self.token_i("}", self.plus_two.clone());
+            return;
+        }
+        let mut in_member_value_pair = false;
+        let n = self.path.len();
+        for i in 0..2 {
+            if n < i + 1 {
+                break;
+            }
+            if matches!(self.k(self.path[n - 1 - i]), Kind::Annotation { .. }) {
+                in_member_value_pair = true;
+                break;
+            }
+        }
+        let short_items = self.has_only_short_items(exprs);
+        let allow_filled = short_items || !in_member_value_pair;
+        self.b.open(self.plus_two.clone());
+        self.token_break_trailing_comment("{", self.plus_two.clone());
+        let has_trailing_comma = self.has_trailing_token(exprs, ",");
+        self.b.break_op(
+            if has_trailing_comma {
+                BreakMode::Forced
+            } else {
+                BreakMode::Unified
+            },
+            "",
+            Indent::ZERO,
+            None,
+        );
+        if allow_filled {
+            self.b.open(Self::zero());
+        }
+        let mode = if short_items {
+            BreakMode::Fill
+        } else {
+            BreakMode::Unified
+        };
+        let mut first = true;
+        for &e in exprs {
+            if !first {
+                self.token(",");
+                self.b.break_op(mode, " ", Indent::ZERO, None);
+            }
+            self.scan(e);
+            first = false;
+        }
+        self.b.guess_token(",");
+        if allow_filled {
+            self.b.close();
+        }
+        self.b.break_indent(self.minus_two.clone());
+        self.b.close();
+        self.token_i("}", self.plus_two.clone());
+    }
+
     fn has_only_short_items(&self, exprs: &[Id]) -> bool {
         for &e in exprs {
             let s = self.start(e);
@@ -1370,6 +1578,17 @@ impl<'a> Visitor<'a> {
             }
         }
         true
+    }
+
+    fn has_trailing_token(&self, nodes: &[Id], token: &str) -> bool {
+        let Some(&last) = nodes.last() else {
+            return false;
+        };
+        let input = self.b.input;
+        match input.token_at(self.end(last)) {
+            Some(t) => input.tok(t).text == token,
+            None => false,
+        }
     }
 
     /// DimensionHelpers.extractDims: the base type and the annotations of each dimension.
@@ -1932,6 +2151,52 @@ impl<'a> Visitor<'a> {
 
     // ---- lambdas ----
 
+    fn visit_lambda(&mut self, id: Id) {
+        let Kind::Lambda { params, body } = self.k(id) else {
+            unreachable!()
+        };
+        self.sync(id);
+        let statement_body = matches!(self.k(*body), Kind::Block { .. });
+        let parens = self.b.peek_is("(");
+        self.b.open(if parens {
+            self.plus_four.clone()
+        } else {
+            Self::zero()
+        });
+        if parens {
+            self.token("(");
+        }
+        let mut first = true;
+        for &p in params {
+            if !first {
+                self.token(",");
+                self.break_op(" ");
+            }
+            let dir = self.field_annotation_direction(self.ast.var(p).mods);
+            self.visit_variables(&[p], DeclKind::None, dir);
+            first = false;
+        }
+        if parens {
+            self.token(")");
+        }
+        self.b.close();
+        self.b.space();
+        self.b.op("->");
+        self.b.open(if statement_body {
+            Self::zero()
+        } else {
+            self.plus_four.clone()
+        });
+        if statement_body {
+            self.b.space();
+            self.visit_block(*body, true, false, false);
+        } else {
+            self.break_op(" ");
+            self.scan(*body);
+        }
+        self.b.close();
+    }
+
     // ---- methods ----
 
     fn visit_method(&mut self, id: Id) {
@@ -2472,6 +2737,105 @@ impl<'a> Visitor<'a> {
         }
         lines.push("\"\"\"".to_string());
         self.b.multiline_token(source, lines);
+    }
+
+    fn ambiguous_unary_operator(&self, op: UnaryOp, expr: Id) -> bool {
+        if !matches!(op, UnaryOp::Minus | UnaryOp::Plus) {
+            return false;
+        }
+        let tag = match self.k(expr) {
+            Kind::Unary { op, .. } => Some(*op),
+            Kind::Literal { .. } if self.source(expr).starts_with('-') => Some(UnaryOp::Minus),
+            _ => None,
+        };
+        let Some(tag) = tag else { return false };
+        if tag.is_postfix() {
+            return false;
+        }
+        tag.name().starts_with(op.name())
+    }
+
+    fn visit_binary(&mut self, id: Id) {
+        self.sync(id);
+        let mut operands = Vec::new();
+        let mut operators = Vec::new();
+        let prec = self.precedence(id);
+        self.walk_infix(prec, id, &mut operands, &mut operators);
+        let mode = if self.has_only_short_items(&operands) {
+            BreakMode::Fill
+        } else {
+            BreakMode::Unified
+        };
+        self.b.open(self.plus_four.clone());
+        self.scan(operands[0]);
+        for (i, op) in operators.iter().enumerate() {
+            self.b.break_op(mode, " ", Indent::ZERO, None);
+            self.b.op(op);
+            self.b.space();
+            self.scan(operands[i + 1]);
+        }
+        self.b.close();
+    }
+
+    fn precedence(&self, id: Id) -> u8 {
+        match self.k(id) {
+            Kind::Binary { op, .. } => crate::parser::precedence(op),
+            _ => 0,
+        }
+    }
+
+    fn walk_infix(
+        &self,
+        prec: u8,
+        e: Id,
+        operands: &mut Vec<Id>,
+        operators: &mut Vec<&'static str>,
+    ) {
+        if let Kind::Binary { op, lhs, rhs } = self.k(e) {
+            if self.precedence(e) == prec {
+                self.walk_infix(prec, *lhs, operands, operators);
+                operators.push(op);
+                self.walk_infix(prec, *rhs, operands, operators);
+                return;
+            }
+        }
+        operands.push(e);
+    }
+
+    fn visit_new_class(&mut self, id: Id) {
+        let Kind::NewClass {
+            encl,
+            targs,
+            clazz,
+            args,
+            body,
+        } = self.k(id)
+        else {
+            unreachable!()
+        };
+        self.sync(id);
+        self.b.open(Self::zero());
+        if let Some(e) = encl {
+            self.scan(*e);
+            self.b.break_unified("");
+            self.token(".");
+        }
+        self.token("new");
+        self.b.space();
+        self.add_type_arguments(targs, self.plus_four.clone());
+        if let Some(body) = body {
+            let bmods = self.ast.class(*body).mods;
+            let annos = self.ast.mods(bmods).1.to_vec();
+            let annotations = self.visit_modifiers(bmods, &annos, Dir::Horizontal, None);
+            self.visit_annotations(&annotations, false, true);
+        }
+        self.scan(*clazz);
+        self.add_arguments(args, self.plus_four.clone());
+        self.b.close();
+        if let Some(body) = body {
+            let members = &self.ast.class(*body).members;
+            self.add_body_declarations(members, true, true);
+        }
     }
 
     fn method_name(&self, call: Id) -> &'a str {
