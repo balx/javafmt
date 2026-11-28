@@ -6,6 +6,7 @@
 
 pub mod ast;
 pub mod builder;
+pub mod comments;
 pub mod doc;
 pub mod input;
 pub mod lexer;
@@ -141,13 +142,13 @@ fn format_source(source: &str, options: &Options) -> Result<String, FormatError>
         return Err(e);
     }
     let line_separator = text::guess_line_separator(source);
+    let helper = comments::CommentsHelper {
+        input: &input,
+        line_separator,
+        options,
+    };
     let mut tags = std::mem::take(&mut v.b.tags);
-    let actions = doc::solve(
-        &doc,
-        options.max_line_length as i32,
-        &Verbatim(&input),
-        &mut tags,
-    );
+    let actions = doc::solve(&doc, options.max_line_length as i32, &helper, &mut tags);
     let blank_lines = std::mem::take(&mut v.b.blank_lines);
     let mut out = output::Output::new(line_separator, &input, blank_lines);
     out.replay(actions, &tags);
@@ -155,13 +156,4 @@ fn format_source(source: &str, options: &Options) -> Result<String, FormatError>
     let mut formatted = out.text();
     formatted.push_str(line_separator);
     Ok(formatted)
-}
-
-/// Prints comments exactly as they appear in the input.
-struct Verbatim<'a>(&'a input::Input);
-
-impl doc::CommentRewriter for Verbatim<'_> {
-    fn rewrite(&self, tok: usize, _max_width: i32, _column0: i32) -> String {
-        self.0.toks[tok].text.clone()
-    }
 }
