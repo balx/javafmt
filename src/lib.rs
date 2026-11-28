@@ -4,6 +4,10 @@
 //! 2.0. This is a port of google-java-format (<https://github.com/google/google-java-format>);
 //! see NOTICE.
 
+pub mod input;
+pub mod lexer;
+pub mod text;
+
 use std::fmt;
 
 /// An error that prevented formatting (FormatterDiagnostic).
@@ -22,6 +26,26 @@ impl FormatError {
             line: -1,
             column: -1,
             message: message.into(),
+        }
+    }
+
+    /// An error at byte offset `pos` in `src`.
+    pub fn at(src: &str, pos: usize, message: &str) -> Self {
+        let pos = pos.min(src.len());
+        let line_start = src[..pos].rfind(['\n', '\r']).map(|i| i + 1).unwrap_or(0);
+        let line = text::line_offsets(&src[..pos]).len() as i64;
+        let mut col = 0i64;
+        for c in src[line_start..pos].chars() {
+            if c == '\t' {
+                col = col / 8 * 8 + 8;
+            } else {
+                col += c.len_utf16() as i64;
+            }
+        }
+        FormatError {
+            line,
+            column: col + 1,
+            message: message.to_string(),
         }
     }
 
@@ -77,7 +101,8 @@ impl Default for Options {
 
 /// Formats a whole Java compilation unit, like the gjf CLI.
 ///
-/// For now this returns the input unchanged.
+/// So far this only lexes: it returns the input unchanged, or the first lexical error.
 pub fn format(source: &str, _options: &Options) -> Result<String, FormatError> {
+    input::Input::new(source)?;
     Ok(source.to_string())
 }
