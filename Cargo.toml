@@ -1,0 +1,18 @@
+[package]
+name = "javafmt"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, byte-identical Rust port of google-java-format"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[lib]
+name = "javafmt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "javafmt"
+path = "src/main.rs"
+
+[dependencies]
+

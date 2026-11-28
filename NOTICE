@@ -1,0 +1,15 @@
+javafmt
+Copyright 2026 the javafmt authors
+
+This product is a Rust port of google-java-format
+(https://github.com/google/google-java-format), version 2.0.0,
+Copyright 2015-2026 Google Inc. and the google-java-format authors,
+licensed under the Apache License, Version 2.0.
+
+The formatting algorithm (layout model, AST visitor rules, comment and javadoc
+formatting, import ordering, unused import removal, string reflow and cleanups)
+is translated from google-java-format's Java sources. The javadoc Markdown
+support reimplements the parts of commonmark-java (BSD-2-Clause,
+Copyright (c) 2015, Atlassian Pty Ltd) behavior that google-java-format relies on.
+
+javafmt is not affiliated with or endorsed by Google.
