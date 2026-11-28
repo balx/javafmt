@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/balx/javafmt/actions/workflows/ci.yml/badge.svg)](https://github.com/balx/javafmt/actions/workflows/ci.yml)
 
-**Byte-identical to google-java-format, no JVM, about 20x faster on a single file.**
+**Byte-identical to google-java-format, no JVM, 20-50x faster on a single file.**
 
 ![javafmt vs google-java-format benchmark](docs/bench.svg)
 
