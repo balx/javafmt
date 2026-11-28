@@ -15,6 +15,7 @@ pub mod javadoc;
 pub mod lexer;
 pub mod output;
 pub mod parser;
+pub mod strings;
 pub mod text;
 pub mod visitor;
 
@@ -105,6 +106,7 @@ pub struct Options {
     pub cleanup: bool,
     pub sort_imports: bool,
     pub remove_unused_imports: bool,
+    pub reflow_long_strings: bool,
 }
 
 impl Default for Options {
@@ -116,6 +118,7 @@ impl Default for Options {
             cleanup: true,
             sort_imports: true,
             remove_unused_imports: true,
+            reflow_long_strings: true,
         }
     }
 }
@@ -136,9 +139,13 @@ pub fn format_ranges(
 ) -> Result<String, FormatError> {
     catch(|| {
         let cleaned = cleanup::apply(source, ranges, options)?;
-        let reps =
-            format_replacements(&cleaned.contents, &cleaned.ranges, options, options.cleanup)?;
-        Ok(cleanup::Edit::apply(&cleaned.contents, &reps).contents)
+        let (formatted, edit) =
+            format_replacements_applied(&cleaned.contents, &cleaned.ranges, options)?;
+        if options.reflow_long_strings {
+            let mapped = edit.map_ranges(&cleaned.ranges);
+            return strings::wrap(options.max_line_length, &formatted, options, &mapped);
+        }
+        Ok(formatted)
     })
 }
 
@@ -166,6 +173,16 @@ fn catch<T>(f: impl FnOnce() -> Result<T, FormatError>) -> Result<T, FormatError
             Err(FormatError::new(format!("internal formatter error: {msg}")))
         }
     }
+}
+
+pub(crate) fn format_replacements_applied(
+    source: &str,
+    ranges: &[CharRange],
+    options: &Options,
+) -> Result<(String, cleanup::Edit), FormatError> {
+    let reps = format_replacements(source, ranges, options, options.cleanup)?;
+    let edit = cleanup::Edit::apply(source, &reps);
+    Ok((edit.contents.clone(), edit))
 }
 
 /// Formatter.getFormatReplacements: core whitespace formatting of the given ranges.

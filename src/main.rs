@@ -29,6 +29,8 @@ Options:
     Do not fix the import order. Unused imports will still be removed.
   --skip-removing-unused-imports
     Do not remove unused imports. Imports will still be sorted.
+  --skip-reflowing-long-strings
+    Do not reflow string literals that exceed the column limit.
   --skip-javadoc-formatting
     Do not reformat javadoc.
   --skip-reordering-modifiers
@@ -171,6 +173,7 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
             "--fix-imports-only" => p.fix_imports_only = true,
             "--skip-sorting-imports" => options.sort_imports = false,
             "--skip-removing-unused-imports" => options.remove_unused_imports = false,
+            "--skip-reflowing-long-strings" => options.reflow_long_strings = false,
             "--skip-javadoc-formatting" => options.format_javadoc = false,
             "--skip-reordering-modifiers" => options.reorder_modifiers = false,
             "--cleanup" => match value.as_deref() {

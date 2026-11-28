@@ -3,8 +3,8 @@
 //! `tests/testdata` and `tests/testjavadoc` hold a vendored subset.
 //!
 //! Modes match gjf's tests: testdata uses FormatterIntegrationTest's settings (cleanups off,
-//! imports untouched, modifiers reordered); testjavadoc uses `new Formatter().formatSource`
-//! (cleanups on, imports untouched).
+//! imports untouched, modifiers reordered, long strings reflowed); testjavadoc uses
+//! `new Formatter().formatSource` (cleanups on, imports and strings untouched).
 
 use javafmt::Options;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ fn javadoc_options() -> Options {
     Options {
         sort_imports: false,
         remove_unused_imports: false,
+        reflow_long_strings: false,
         ..Default::default()
     }
 }
