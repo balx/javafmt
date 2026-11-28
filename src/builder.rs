@@ -89,7 +89,10 @@ pub struct LayoutBuilder<'a> {
     token_i: usize,
     input_position: i64,
     depth: i32,
+    last_partial_format_boundary: i64,
     pub blank_lines: HashMap<i32, BlankLine>,
+    /// Closed ranges of tok indices that can be formatted independently.
+    pub partial_format_ranges: Vec<(i32, i32)>,
     pub tags: Tags,
     next_hug: u32,
     pub error: Option<FormatError>,
@@ -103,7 +106,9 @@ impl<'a> LayoutBuilder<'a> {
             token_i: 0,
             input_position: i64::MIN,
             depth: 0,
+            last_partial_format_boundary: -1,
             blank_lines: HashMap::new(),
+            partial_format_ranges: Vec::new(),
             tags: Tags::default(),
             next_hug: 0,
             error: None,
@@ -395,6 +400,23 @@ impl<'a> LayoutBuilder<'a> {
         self.break_op(BreakMode::Forced, "", Indent::ZERO, None);
     }
 
+    pub fn mark_for_partial_format(&mut self) {
+        let ti = self.token_i as i64;
+        if self.last_partial_format_boundary == -1 {
+            self.last_partial_format_boundary = ti;
+            return;
+        }
+        if ti == self.last_partial_format_boundary {
+            return;
+        }
+        let start = self.last_partial_format_boundary as usize;
+        let end = self.token_i - 1;
+        let lo = self.input.toks[self.input.start_tok(start)].index;
+        let hi = self.input.toks[self.input.end_tok(end)].index;
+        self.partial_format_ranges.push((lo, hi));
+        self.last_partial_format_boundary = ti;
+    }
+
     pub fn blank_line(&mut self, k: i32, wanted: BlankLine) {
         match self.blank_lines.remove(&k) {
             Some(old) => {
@@ -428,6 +450,7 @@ impl<'a> LayoutBuilder<'a> {
 
     /// Converts the recorded events into a Doc tree.
     pub fn build(&mut self) -> Rc<Group> {
+        self.mark_for_partial_format();
         let comment_events = self.comment_events();
         let events = std::mem::take(&mut self.events);
         let spliced = splice_events(events, comment_events);

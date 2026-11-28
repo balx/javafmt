@@ -1,6 +1,6 @@
 //! Command-line interface, compatible with google-java-format's.
 
-use javafmt::{FormatError, Options};
+use javafmt::{CharRange, FormatError, Options, text};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,6 +29,12 @@ Options:
     Prints the paths of the files whose contents would change if the formatter were run normally.
   --set-exit-if-changed
     Return exit code 1 if there are any formatting changes.
+  --lines, -lines, --line, -line
+    Line range(s) to format, e.g. the first 5 lines are 1:5 (1-based; default is all).
+  --offset, -offset
+    Character offset to format (0-based; default is all).
+  --length, -length
+    Character length to format.
   --help, -help, -h
     Print this usage statement.
   --version, -version, -v
@@ -37,6 +43,9 @@ Options:
     Read options and filenames from file.
 
 If -i is given with -, the result is sent to stdout.
+The --lines, --offset, and --length flags may be given more than once.
+The --offset and --length flags must be given an equal number of times.
+If --lines, --offset, or --length are given, only one file (or -) may be given.
 
 ";
 
@@ -44,6 +53,9 @@ If -i is given with -, the result is sent to stdout.
 struct Params {
     files: Vec<String>,
     in_place: bool,
+    lines: Vec<(usize, usize)>,
+    offsets: Vec<usize>,
+    lengths: Vec<usize>,
     version: bool,
     help: bool,
     stdin: bool,
@@ -112,6 +124,37 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
         };
         match flag.as_str() {
             "-i" | "-r" | "-replace" | "--replace" => p.in_place = true,
+            "--lines" | "-lines" | "--line" | "-line" => {
+                let v = get_value(value)?;
+                for r in v.split(',') {
+                    let parts: Vec<&str> = r.split(':').collect();
+                    let n = |s: &str| {
+                        s.trim()
+                            .parse::<i64>()
+                            .map_err(|_| format!("For input string: \"{s}\""))
+                    };
+                    match parts.len() {
+                        1 => {
+                            let l = n(parts[0])? - 1;
+                            p.lines.push((l.max(0) as usize, (l + 1).max(0) as usize));
+                        }
+                        2 => {
+                            let a = n(parts[0])? - 1;
+                            let b = n(parts[1])? - 1;
+                            p.lines.push((a.max(0) as usize, (b + 1).max(0) as usize));
+                        }
+                        _ => return Err(r.to_string()),
+                    }
+                }
+            }
+            "--offset" | "-offset" => {
+                let v = get_value(value)?;
+                p.offsets.push(parse_int(v, &flag)?);
+            }
+            "--length" | "-length" => {
+                let v = get_value(value)?;
+                p.lengths.push(parse_int(v, &flag)?);
+            }
             "--version" | "-version" | "-v" => p.version = true,
             "--help" | "-help" | "-h" => p.help = true,
             "--skip-javadoc-formatting" => options.format_javadoc = false,
@@ -132,8 +175,15 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
         }
     }
     let files_to_format = p.files.len() + p.stdin as usize;
+    let is_selection = !p.lines.is_empty() || !p.offsets.is_empty() || !p.lengths.is_empty();
     if p.in_place && p.files.is_empty() {
         return Err("in-place formatting was requested but no files were provided".into());
+    }
+    if is_selection && files_to_format != 1 {
+        return Err("partial formatting is only support for a single file".into());
+    }
+    if p.offsets.len() != p.lengths.len() {
+        return Err("-offsets and -lengths flags must be provided in matching pairs".into());
     }
     if files_to_format == 0 && !p.version && !p.help {
         return Err("no files were provided".into());
@@ -148,6 +198,49 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
         return Err("cannot use --dry-run and --replace at the same time".into());
     }
     Ok(p)
+}
+
+/// FormatFileCallable.characterRanges.
+fn character_ranges(p: &Params, input: &str) -> Vec<CharRange> {
+    if p.lines.is_empty() && p.offsets.is_empty() {
+        return vec![(0, input.len())];
+    }
+    let mut ranges = Vec::new();
+    // Formatter.lineRangesToCharRanges
+    let mut lines = text::line_offsets(input);
+    lines.push(input.len() + 1);
+    let n = lines.len() - 1;
+    for &(a, b) in &p.lines {
+        let (a, b) = (a.min(n), b.min(n));
+        if a >= b {
+            continue;
+        }
+        let start = lines[a];
+        let end = lines[b] - 1;
+        if start <= end {
+            ranges.push((start.min(input.len()), end.min(input.len())));
+        }
+    }
+    for (i, &off) in p.offsets.iter().enumerate() {
+        let len = if p.lengths[i] == 0 { 1 } else { p.lengths[i] };
+        let s = text::byte_index(input, off);
+        let e = utf16_to_byte_unclamped(input, off + len);
+        ranges.push((s, e));
+    }
+    ranges
+}
+
+fn utf16_to_byte_unclamped(input: &str, idx: usize) -> usize {
+    let total = text::jlen(input);
+    if idx > total {
+        input.len() + (idx - total)
+    } else {
+        text::byte_index(input, idx)
+    }
+}
+
+fn format_one(p: &Params, options: &Options, input: &str) -> Result<String, FormatError> {
+    javafmt::format_ranges(input, &character_ranges(p, input), options)
 }
 
 fn main() -> ExitCode {
@@ -181,7 +274,7 @@ fn main() -> ExitCode {
             .assume_filename
             .clone()
             .unwrap_or_else(|| "<stdin>".into());
-        match javafmt::format(&input, &options) {
+        match format_one(&p, &options, &input) {
             Err(e) => {
                 let _ = write!(err, "{}", e.format_diagnostic(&name, &input));
                 false
@@ -237,7 +330,7 @@ fn format_files(p: &Params, options: &Options, out: &mut impl Write, err: &mut i
     let mut results: Vec<FileResult> = jobs
         .into_iter()
         .map(|(path, input)| {
-            let output = javafmt::format(&input, options);
+            let output = format_one(p, options, &input);
             FileResult {
                 path,
                 input,

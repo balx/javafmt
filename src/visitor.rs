@@ -38,6 +38,7 @@ pub struct Visitor<'a> {
     minus_four: Indent,
     plus_two: Indent,
     plus_four: Indent,
+    in_expression: Vec<bool>,
     path: Vec<Id>,
     type_annotation_simple_names: HashSet<String>,
     hug_points: HashMap<Id, u32>,
@@ -82,6 +83,7 @@ impl<'a> Visitor<'a> {
             minus_four: Indent::Const(-4 * im),
             plus_two: Indent::Const(2 * im),
             plus_four: Indent::Const(4 * im),
+            in_expression: vec![false],
             path: Vec::new(),
             type_annotation_simple_names: HashSet::new(),
             hug_points: HashMap::new(),
@@ -120,6 +122,11 @@ impl<'a> Visitor<'a> {
             self.b.sync(s);
         }
     }
+    fn mark_for_partial_format(&mut self) {
+        if !*self.in_expression.last().unwrap() {
+            self.b.mark_for_partial_format();
+        }
+    }
     fn gen_sym(&mut self) -> TagId {
         self.b.new_tag()
     }
@@ -148,10 +155,13 @@ impl<'a> Visitor<'a> {
             self.token("_");
             return;
         }
+        let in_expr = self.ast.is_expression(id) || *self.in_expression.last().unwrap();
+        self.in_expression.push(in_expr);
         self.path.push(id);
         let previous = self.b.depth();
         self.visit(id);
         self.path.pop();
+        self.in_expression.pop();
         self.b.check_closed(previous);
     }
 
@@ -657,6 +667,7 @@ impl<'a> Visitor<'a> {
         self.record_markdown_javadoc_position(id);
         let mut after_first_token = false;
         if let Some(p) = pkg {
+            self.mark_for_partial_format();
             let Kind::Package { annotations, name } = self.k(*p) else {
                 unreachable!()
             };
@@ -682,6 +693,7 @@ impl<'a> Visitor<'a> {
                 self.b.blank_line_wanted(BlankLine::Yes);
             }
             for &i in imports {
+                self.mark_for_partial_format();
                 self.b.blank_line_wanted(BlankLine::Preserve);
                 self.scan(i);
                 self.b.forced_break();
@@ -693,6 +705,7 @@ impl<'a> Visitor<'a> {
             if after_first_token {
                 self.b.blank_line_wanted(BlankLine::Yes);
             }
+            self.mark_for_partial_format();
             self.scan(t);
             self.b.forced_break();
             after_first_token = true;
@@ -702,14 +715,17 @@ impl<'a> Visitor<'a> {
             if after_first_token {
                 self.b.blank_line_wanted(BlankLine::Yes);
             }
+            self.mark_for_partial_format();
             self.visit_module(*m);
             self.b.forced_break();
         }
+        self.mark_for_partial_format();
     }
 
     fn drop_empty_declarations(&mut self) {
         while self.b.peek_is(";") {
             self.b.forced_break();
+            self.mark_for_partial_format();
             self.token(";");
         }
     }
@@ -920,6 +936,7 @@ impl<'a> Visitor<'a> {
                     self.b.forced_break();
                     self.b.blank_line_wanted(BlankLine::Preserve);
                 }
+                self.mark_for_partial_format();
                 self.visit_enum_constant_declaration(ec);
                 first = false;
             }
@@ -941,6 +958,7 @@ impl<'a> Visitor<'a> {
             self.add_body_declarations(&members, false, false);
             self.b.forced_break();
             self.b.blank_line_wanted(BlankLine::No);
+            self.mark_for_partial_format();
             self.token_i("}", self.plus_two.clone());
             self.b.close();
         }
@@ -1083,6 +1101,7 @@ impl<'a> Visitor<'a> {
             } else if this_one_gets_blank_line_before || last_one_got_blank_line_before {
                 self.b.blank_line_wanted(BlankLine::Yes);
             }
+            self.mark_for_partial_format();
             if is_var {
                 let fragments = self.variable_fragments(decls, &mut i, decl);
                 let dir = self.field_annotation_direction(self.ast.var(decl).mods);
@@ -1097,6 +1116,7 @@ impl<'a> Visitor<'a> {
         self.b.forced_break();
         self.b.close();
         self.b.forced_break();
+        self.mark_for_partial_format();
         if braces {
             self.b.blank_line_wanted(BlankLine::No);
             self.token_i("}", self.plus_two.clone());
@@ -1375,6 +1395,7 @@ impl<'a> Visitor<'a> {
             self.b.forced_break();
             let mut previous: Option<std::mem::Discriminant<Kind>> = None;
             for &d in directives {
+                self.mark_for_partial_format();
                 let disc = std::mem::discriminant(self.k(d));
                 let yes = previous.map(|p| p != disc).unwrap_or(false);
                 self.b
@@ -1385,6 +1406,7 @@ impl<'a> Visitor<'a> {
             }
             self.b.close();
             self.b.forced_break();
+            self.mark_for_partial_format();
             self.token("}");
         }
     }
@@ -1821,6 +1843,7 @@ impl<'a> Visitor<'a> {
             } else {
                 BlankLine::No
             });
+            self.mark_for_partial_format();
             self.token_i("}", self.plus_two.clone());
         }
     }
@@ -1855,6 +1878,7 @@ impl<'a> Visitor<'a> {
             if !first {
                 self.b.blank_line_wanted(BlankLine::Preserve);
             }
+            self.mark_for_partial_format();
             first = false;
             let fragments = self.variable_fragments(stmts, &mut i, tree);
             if !fragments.is_empty() {
@@ -2031,6 +2055,9 @@ impl<'a> Visitor<'a> {
         self.b.close();
         self.b.forced_break();
         self.b.blank_line_wanted(BlankLine::No);
+        if !cases.is_empty() {
+            self.mark_for_partial_format();
+        }
         self.token_i("}", self.plus_four.clone());
     }
 
@@ -2046,6 +2073,7 @@ impl<'a> Visitor<'a> {
             unreachable!()
         };
         self.sync(id);
+        self.mark_for_partial_format();
         self.b.forced_break();
         let is_default = labels.len() == 1 && matches!(self.k(labels[0]), Kind::DefaultLabel);
         self.b.open(if *rule {
@@ -2474,6 +2502,7 @@ impl<'a> Visitor<'a> {
                 self.b.close();
                 self.b.forced_break();
                 self.b.blank_line_wanted(BlankLine::No);
+                self.mark_for_partial_format();
             }
             self.token_i("}", self.plus_two.clone());
         }

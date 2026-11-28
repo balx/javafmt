@@ -110,9 +110,28 @@ impl Default for Options {
     }
 }
 
-/// Formats a whole Java compilation unit, like the gjf CLI.
+/// A half-open character (byte) range.
+pub type CharRange = (usize, usize);
+
+/// Formats a whole Java compilation unit with all passes enabled by `options`, like the gjf CLI.
 pub fn format(source: &str, options: &Options) -> Result<String, FormatError> {
-    catch(|| format_source(source, options))
+    format_ranges(source, &[(0, source.len())], options)
+}
+
+/// Formats the given character ranges (Formatter.formatSource with ranges).
+pub fn format_ranges(
+    source: &str,
+    ranges: &[CharRange],
+    options: &Options,
+) -> Result<String, FormatError> {
+    catch(|| {
+        let reps = format_replacements(source, ranges, options, true)?;
+        let mut formatted = source.to_string();
+        for r in reps.iter().rev() {
+            formatted.replace_range(r.start..r.end, &r.text);
+        }
+        Ok(formatted)
+    })
 }
 
 fn catch<T>(f: impl FnOnce() -> Result<T, FormatError>) -> Result<T, FormatError> {
@@ -129,8 +148,13 @@ fn catch<T>(f: impl FnOnce() -> Result<T, FormatError>) -> Result<T, FormatError
     }
 }
 
-/// The core whitespace formatting: lex, parse, visit, lay out, and print.
-fn format_source(source: &str, options: &Options) -> Result<String, FormatError> {
+/// Formatter.getFormatReplacements: core whitespace formatting of the given ranges.
+pub fn format_replacements(
+    source: &str,
+    ranges: &[CharRange],
+    options: &Options,
+    reindent: bool,
+) -> Result<Vec<output::Replacement>, FormatError> {
     let input = input::Input::new(source)?;
     let ast = parser::parse(source, &input.toks)?;
     let builder = builder::LayoutBuilder::new(&input);
@@ -156,10 +180,45 @@ fn format_source(source: &str, options: &Options) -> Result<String, FormatError>
     let mut tags = std::mem::take(&mut v.b.tags);
     let actions = doc::solve(&doc, options.max_line_length as i32, &helper, &mut tags);
     let blank_lines = std::mem::take(&mut v.b.blank_lines);
-    let mut out = output::Output::new(line_separator, &input, blank_lines);
+    let partial = std::mem::take(&mut v.b.partial_format_ranges);
+    let mut out = output::Output::new(line_separator, &input, blank_lines, partial);
     out.replay(actions, &tags);
     out.flush();
-    let mut formatted = out.text();
-    formatted.push_str(line_separator);
-    Ok(formatted)
+    let token_ranges = character_ranges_to_token_ranges(&input, ranges)?;
+    Ok(out.format_replacements(&token_ranges, reindent))
+}
+
+pub(crate) fn character_ranges_to_token_ranges(
+    input: &input::Input,
+    ranges: &[CharRange],
+) -> Result<Vec<(i32, i32)>, FormatError> {
+    let text = &input.text;
+    let mut out = Vec::new();
+    for &(lo, hi) in ranges {
+        if hi > text.len() {
+            return Err(FormatError::new(format!(
+                "error: invalid offset ({}) or length ({}); offset + length ({}) > file length ({})",
+                lo,
+                hi - lo,
+                hi,
+                text.len()
+            )));
+        }
+        let (lo2, hi2) = if lo >= hi { (lo, lo + 1) } else { (lo, hi) };
+        let enclosed = input.tokens_in(lo2, hi2);
+        let touches_eof = text[hi.min(text.len())..].chars().all(text::is_whitespace);
+        if enclosed.is_empty() {
+            if touches_eof {
+                out.push((input.k_n, input.k_n + 1));
+            }
+            continue;
+        }
+        let hi_k = if touches_eof {
+            input.k_n + 1
+        } else {
+            input.tok(*enclosed.last().unwrap()).index + 1
+        };
+        out.push((input.tok(enclosed[0]).index, hi_k));
+    }
+    Ok(output::merge_half_open(out))
 }
