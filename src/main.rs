@@ -368,16 +368,36 @@ fn format_files(p: &Params, options: &Options, out: &mut impl Write, err: &mut i
             }
         }
     }
-    let mut results: Vec<FileResult> = jobs
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(jobs.len())
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<FileResult>>> =
+        jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    let (path, input) = &jobs[i];
+                    let output = format_one(p, options, input);
+                    *results[i].lock().unwrap() = Some(FileResult {
+                        path: path.clone(),
+                        input: input.clone(),
+                        output,
+                    });
+                }
+            });
+        }
+    });
+    let mut results: Vec<FileResult> = results
         .into_iter()
-        .map(|(path, input)| {
-            let output = format_one(p, options, &input);
-            FileResult {
-                path,
-                input,
-                output,
-            }
-        })
+        .map(|m| m.into_inner().unwrap().unwrap())
         .collect();
     results.sort_by(|a, b| a.path.cmp(&b.path));
     for r in results {
