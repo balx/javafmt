@@ -3,7 +3,8 @@
 //! `tests/testdata` and `tests/testjavadoc` hold a vendored subset.
 //!
 //! Modes match gjf's tests: testdata uses FormatterIntegrationTest's settings (cleanups off,
-//! modifiers reordered); testjavadoc uses `new Formatter().formatSource` (cleanups on).
+//! imports untouched, modifiers reordered); testjavadoc uses `new Formatter().formatSource`
+//! (cleanups on, imports untouched).
 
 use javafmt::Options;
 use std::path::{Path, PathBuf};
@@ -11,12 +12,18 @@ use std::path::{Path, PathBuf};
 fn testdata_options() -> Options {
     Options {
         cleanup: false,
+        sort_imports: false,
+        remove_unused_imports: false,
         ..Default::default()
     }
 }
 
 fn javadoc_options() -> Options {
-    Options::default()
+    Options {
+        sort_imports: false,
+        remove_unused_imports: false,
+        ..Default::default()
+    }
 }
 
 /// Formats every `*.input` in `dir`, compares with `*.output`, and checks idempotence.

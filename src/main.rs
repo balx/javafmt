@@ -23,6 +23,12 @@ Options:
     File name to use for diagnostics when formatting standard input (default is <stdin>).
   --max-line-length
     Maximum line length (default is 100).
+  --fix-imports-only
+    Fix import order and remove any unused imports, but do no other formatting.
+  --skip-sorting-imports
+    Do not fix the import order. Unused imports will still be removed.
+  --skip-removing-unused-imports
+    Do not remove unused imports. Imports will still be sorted.
   --skip-javadoc-formatting
     Do not reformat javadoc.
   --skip-reordering-modifiers
@@ -62,6 +68,7 @@ struct Params {
     lengths: Vec<usize>,
     version: bool,
     help: bool,
+    fix_imports_only: bool,
     stdin: bool,
     dry_run: bool,
     set_exit_if_changed: bool,
@@ -161,6 +168,9 @@ fn parse_args(args: &[String], options: &mut Options) -> Result<Params, String> 
             }
             "--version" | "-version" | "-v" => p.version = true,
             "--help" | "-help" | "-h" => p.help = true,
+            "--fix-imports-only" => p.fix_imports_only = true,
+            "--skip-sorting-imports" => options.sort_imports = false,
+            "--skip-removing-unused-imports" => options.remove_unused_imports = false,
             "--skip-javadoc-formatting" => options.format_javadoc = false,
             "--skip-reordering-modifiers" => options.reorder_modifiers = false,
             "--cleanup" => match value.as_deref() {
@@ -250,6 +260,9 @@ fn utf16_to_byte_unclamped(input: &str, idx: usize) -> usize {
 }
 
 fn format_one(p: &Params, options: &Options, input: &str) -> Result<String, FormatError> {
+    if p.fix_imports_only {
+        return javafmt::fix_imports(input, options);
+    }
     javafmt::format_ranges(input, &character_ranges(p, input), options)
 }
 

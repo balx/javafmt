@@ -9,6 +9,7 @@ pub mod builder;
 pub mod cleanup;
 pub mod comments;
 pub mod doc;
+pub mod imports;
 pub mod input;
 pub mod javadoc;
 pub mod lexer;
@@ -102,6 +103,8 @@ pub struct Options {
     pub format_javadoc: bool,
     pub reorder_modifiers: bool,
     pub cleanup: bool,
+    pub sort_imports: bool,
+    pub remove_unused_imports: bool,
 }
 
 impl Default for Options {
@@ -111,6 +114,8 @@ impl Default for Options {
             format_javadoc: true,
             reorder_modifiers: true,
             cleanup: true,
+            sort_imports: true,
+            remove_unused_imports: true,
         }
     }
 }
@@ -134,6 +139,18 @@ pub fn format_ranges(
         let reps =
             format_replacements(&cleaned.contents, &cleaned.ranges, options, options.cleanup)?;
         Ok(cleanup::Edit::apply(&cleaned.contents, &reps).contents)
+    })
+}
+
+/// Only fixes imports (--fix-imports-only).
+pub fn fix_imports(source: &str, options: &Options) -> Result<String, FormatError> {
+    catch(|| {
+        let opts = Options {
+            cleanup: false,
+            reorder_modifiers: false,
+            ..options.clone()
+        };
+        Ok(cleanup::apply(source, &[(0, source.len())], &opts)?.contents)
     })
 }
 

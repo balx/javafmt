@@ -4,7 +4,7 @@
 use crate::ast::*;
 use crate::input::{self, Input, Tok};
 use crate::output::Replacement;
-use crate::{CharRange, FormatError, Options, parser, text};
+use crate::{CharRange, FormatError, Options, imports, parser, text};
 
 /// The result of applying sorted, non-overlapping replacements (Edit).
 #[derive(Debug, Clone)]
@@ -134,7 +134,11 @@ pub fn apply(
             )));
         }
     }
-    if !options.cleanup && !options.reorder_modifiers {
+    let any = options.remove_unused_imports
+        || options.cleanup
+        || options.reorder_modifiers
+        || options.sort_imports;
+    if !any {
         return Ok(Cleaned {
             contents: contents.to_string(),
             ranges: ranges.to_vec(),
@@ -169,12 +173,20 @@ pub fn apply(
         *cur = edit.contents;
         *cur_ranges = merge(new_ranges);
     };
+    if options.remove_unused_imports {
+        let reps = imports::find_unused_imports(&cur)?;
+        step(&mut cur, &mut cur_ranges, reps);
+    }
     if options.cleanup {
         let reps = scan_cleanups(&cur, &cur_ranges)?;
         step(&mut cur, &mut cur_ranges, reps);
     }
     if options.reorder_modifiers {
         let reps = find_modifier_replacements(&cur, &cur_ranges)?;
+        step(&mut cur, &mut cur_ranges, reps);
+    }
+    if options.sort_imports {
+        let reps = imports::find_import_order_replacements(&cur)?;
         step(&mut cur, &mut cur_ranges, reps);
     }
     if cur.is_empty() && !ranges.is_empty() {
